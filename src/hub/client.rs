@@ -120,6 +120,9 @@ pub enum HubClientError {
         base: String,
         /// What went wrong
         reason: String,
+        /// Whether the connection attempt ran out of time, which callers
+        /// that tell timeouts apart still see as one
+        timed_out: bool,
     },
     /// The hub could not be reached or sent something unreadable
     #[error("could not reach the hub at {base}: {reason}")]
@@ -138,6 +141,20 @@ pub enum HubClientError {
     /// The hub refused the request
     #[error("the hub refused: {0}")]
     Refused(String),
+}
+
+impl HubClientError {
+    /// Whether the hub, or the connection to it, ran out of time
+    pub fn timed_out(&self) -> bool {
+        matches!(
+            self,
+            Self::TimedOut(_)
+                | Self::NotSent {
+                    timed_out: true,
+                    ..
+                }
+        )
+    }
 }
 
 /// A spoke's link to its hub
@@ -214,13 +231,16 @@ impl HubClient {
     ) -> Result<R, HubClientError> {
         // a timeout keeps its kind, so a script's timeout handling sees it
         let unreachable = |error: reqwest::Error| {
-            if error.is_timeout() {
-                HubClientError::TimedOut(timeout)
-            } else if error.is_connect() {
+            // a connect timeout is checked before other timeouts: no request
+            // left this machine, which a write must report as nothing sent
+            if error.is_connect() {
                 HubClientError::NotSent {
                     base: self.base.clone(),
                     reason: error.to_string(),
+                    timed_out: error.is_timeout(),
                 }
+            } else if error.is_timeout() {
+                HubClientError::TimedOut(timeout)
             } else {
                 HubClientError::Unreachable {
                     base: self.base.clone(),
@@ -683,7 +703,7 @@ impl Remote for HubClient {
                     reason: error.message,
                 }),
                 Err(error) => Err(Unreachable {
-                    timed_out: matches!(error, HubClientError::TimedOut(_)),
+                    timed_out: error.timed_out(),
                     reason: error.to_string(),
                 }),
             }

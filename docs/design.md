@@ -425,7 +425,8 @@ credential writes it back this way
   (`POST /hub/v1/op/write`, under the same spoke trust as `op/read`), which forgets its own copies, and then forgets
   its own. The spoke's hub client resolves the hub only to Tailscale and loopback addresses, the only ones the hub's
   guard answers, follows no redirect, and refuses to send a write to a hub configured at any other literal address,
-  so a name that resolves to a LAN host while Tailscale is down never receives the values. A hub cannot reach other spokes, which keep their cached config values until they restart. A running
+  so a name that resolves to a LAN host while Tailscale is down never receives the values. A hub cannot reach other spokes, which keep their cached config values, even across an ordinary restart's
+  handoff, until `codemode-mcp service restart --fresh` runs there. A running
   upstream keeps the old value until it reconnects
 - Wire: a companion gets `{"write": {"values": [{"reference", "value"}], "reason"}}` and answers `{"written":
   [{"reference", "outcome"}]}` (`set`, `added`, `created`) in order, or `{"error": {code, message}}` with

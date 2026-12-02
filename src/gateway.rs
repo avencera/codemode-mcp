@@ -391,9 +391,10 @@ fn agent_browser(config: &Config) -> AgentBrowser {
 /// kind, so `except TimeoutError` catches it as it would a local one
 fn hub_unreachable(error: &HubClientError) -> HubError {
     HubError {
-        kind: match error {
-            HubClientError::TimedOut(_) => HubErrorKind::TimedOut,
-            _ => HubErrorKind::Failed,
+        kind: if error.timed_out() {
+            HubErrorKind::TimedOut
+        } else {
+            HubErrorKind::Failed
         },
         message: error.to_string(),
     }
