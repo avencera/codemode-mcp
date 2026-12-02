@@ -337,6 +337,97 @@ approved wherever the owner is
 - A server with `needs_owner_here = true` (1Password Environments) has its calls refused before approval while
   the owner is away, with a message pointing to these commands
 
+### Program writes (`src/companion/write.rs`, `src/secrets/write.rs`)
+
+`codemode-mcp op write` hands values a program holds back to 1Password, such as an OAuth refresh token the
+provider rotated on use, without an agent, an argument list or a file ever holding them. It is a CLI for
+programs only; agents get no tool for it, and the server instructions tell them a program that rotates a
+credential writes it back this way
+
+- This reverses the rule that a companion only creates and never overwrites: a write sets existing fields, adds
+  missing ones and creates a missing item. 1Password's item history keeps each overwritten value, so an
+  overwrite can be undone there. `companion create` itself still refuses an existing title
+- `POST /admin/op/write` (owner proof, since the body holds values and the route changes 1Password) takes 1 to
+  `MAX_WRITE_ITEMS` (10) `{reference, value}` pairs, a required reason and an optional companion. The CLI reads
+  one value from stdin minus one trailing newline, or with `--json` an object of references to strings, refusing a
+  repeated key, a non-string value and anything over `MAX_BODY_BYTES`; serde's messages are not shown for input
+  that is not an object, since they could quote a value. The admin and hub routes likewise answer a body they
+  cannot read with a fixed `invalid` message and the extractor's status, never the extractor's text. A value is
+  never taken from argv or the environment, and output and errors name references only
+- Parse, don't validate: the pairs become `Writes` once, at the admin route, the hub route and the companion. Each
+  reference is a `WriteTarget` (`op://vault/item/[section/]field`, every part `is_item_name`, so no `?` attribute
+  query, `$`, leading `-` or lookalike character, and the reference reads back exactly what was written); values
+  are non-empty UTF-8 within `MAX_ITEM_VALUE_JSON_BYTES` each, a field named twice (ignoring case) is refused, and
+  the whole batch must fit one companion request with room for the reason
+- Sources: this Mac while `Mac::present`, Touch ID is on and `[secrets] write_vaults` lists every vault in the
+  batch; every companion Mac after `PHONE_GRACE`, or at once, as for program reads. Phones are never asked: iOS
+  1Password has no write API. `companion` names one companion and skips this Mac. With this Mac out and no
+  companion, the write fails at once naming why, asking nobody. Each companion refuses vaults missing from its own
+  `[companion] write_vaults` as `not_allowed` before any prompt. The first Mac to write everything wins; a Deny
+  takes only its Mac out; with no winner the result is unconfirmed if any Mac may have written, else denied if
+  any denied, else failed, naming what each said
+- Prompt (Touch ID, other button Deny, one per batch): `write N values from a program on <place> into
+  1Password, overwriting what is there and adding what is missing: <every reference>, for "<reason>"`. No
+  approval is reused; there is no keep window for writes. A spoke's reason is quoted as `<spoke>: <reason>`
+- Write path on the Mac that runs `op` (`OnePassword::write_local`): writes are grouped by vault and item without
+  regard to case, and every item is resolved and checked before any is written. `op item list --vault V --format
+  json` (no values) finds the items whose title matches without regard to case, or whose id matches exactly: none
+  means create, several are refused. A name shaped like an id (`secrets::looks_like_id`, 26 lowercase letters and
+  digits) that matches nothing is refused rather than created, since the list leaves archived items out. Two groups
+  that resolve to one item (its title and its id) are refused, since each would edit a copy fetched before the
+  other's edit. One is fetched with `op item get ID --vault V --format json`; an item whose JSON names a passkey
+  anywhere (a key containing `passkey`, or a `type`, `category` or `purpose` of that kind) is refused, since `op
+  item edit --help` (op 2.42) says a JSON template overwrites passkeys. How `op item get` shows a passkey is
+  unconfirmed, so every `LOGIN` and `PASSKEY` item is refused as well, whatever its JSON shows. An item with
+  `files` or of category `DOCUMENT` is refused, since whether attachments survive a template edit is unconfirmed.
+  Each field is then set in the JSON: a label matching without regard to case or an id matching exactly, in the
+  named section (matched the same way) or, without one, in any section; several matches are refused. `Writes`
+  refuses two references to one field name of an item whatever their sections (`Item/token` and
+  `Item/OAuth/token` may be one field, and when they are two, the first no longer reads back one value), and
+  `plan_edit` refuses two references that still land on one field. Items are told apart by id, so naming a vault
+  by its name and by its id still finds one item. A set field keeps its type and loses
+  `entropy` and `password_details`, which 1Password works out again. A missing field is added as `CONCEALED`, with
+  its label as id unless taken, in the named section, which is created with its label as id when missing. The
+  edited JSON goes to `op item edit ID --vault V` on stdin (`secrets/spawn.rs`), and a missing item to `op item
+  create --vault V --format json -` as an `API_CREDENTIAL` template, confirmed by the id in its answer. Failures
+  forward one line of `op`'s stderr with every value of the batch and every field value of the item (and their
+  JSON-escaped forms) replaced with `[redacted]`, longest first. The item JSON is held in `Zeroizing` buffers where
+  it is bytes and never logged
+- Detached: once Touch ID approves, the write runs in its own task under `WRITE_DEADLINE` (300 s), holding this
+  Mac's write lock (`OnePassword::writing`) on the gateway or the prompt lock on a companion, so a lost race, a
+  hangup or the request timeout cannot kill `op` mid-edit. A timeout or a lost answer after `op` had the item, and
+  on the gateway side a timeout, broken stream or unreadable answer after the request went out, is
+  `write_unconfirmed` ("check the item"), never a refusal. A failure partway names the references already written
+  and is `write_unconfirmed` too, so it outranks another Mac's Deny in the result.
+  Two Macs may both write one batch after a race both approved; setting the same values again only adds a history
+  entry. Unconfirmed: if both approve at the same moment for a field or item that does not exist yet, each may add
+  it, leaving a duplicate field or item. Not handled: a slower Mac that finishes after the program has already
+  rotated again could put the older value back, and a companion write that finishes after the gateway reported it
+  unconfirmed is not followed by another forget. Both need two Macs approving one prompt each, close together.
+  Also not handled: a phone read already waiting on Face ID when a write lands can seal the old value again, and a
+  spoke trusts whichever tailnet node the hub's name resolves to, as it does for every hub request
+- Accounts: `op` runs with no `--account`, so it uses the account it was last signed in to; `write_vaults` names
+  vaults, not accounts. With two accounts that each have a vault of a listed name, which one a write changes
+  depends on that
+- Cache: whatever the outcome past the checks, `OnePassword::forget_written` drops every cached reference that may
+  read a written field (`secrets::written_over`: in the same vault, any field of the same item, or the same field
+  name of any item, without regard to case, where a vault or item named by something shaped like an id matches any,
+  so a copy read through an id, a field's id instead of its label, or another spelling goes too) from the config
+  cache (`known`, which also feeds `secrets.handoff` at the next restart and the hub's answers to spokes' config
+  reads), every keep grant for them under any destination or spoke, and the phones' sealed copies, and bumps the
+  forget counter so a read approved meanwhile keeps nothing. The write and the forget run in a task of their
+  own, so a caller that hangs up after Touch ID approved does not skip the forget. A spoke forwards the write to the hub
+  (`POST /hub/v1/op/write`, under the same spoke trust as `op/read`), which forgets its own copies, and then forgets
+  its own. The spoke's hub client resolves the hub only to Tailscale and loopback addresses, the only ones the hub's
+  guard answers, follows no redirect, and refuses to send a write to a hub configured at any other literal address,
+  so a name that resolves to a LAN host while Tailscale is down never receives the values. A hub cannot reach other spokes, which keep their cached config values until they restart. A running
+  upstream keeps the old value until it reconnects
+- Wire: a companion gets `{"write": {"values": [{"reference", "value"}], "reason"}}` and answers `{"written":
+  [{"reference", "outcome"}]}` (`set`, `added`, `created`) in order, or `{"error": {code, message}}` with
+  `not_allowed`, `denied`, `write_failed` or `write_unconfirmed`. A companion from before has no `reference` in the
+  request and answers `not_allowed` / `malformed request`, reported as "does not support writing; update
+  codemode-mcp there". A hub from before answers 404, reported the same way
+
 ### App sessions
 
 The protocol has no session id, so the server issues its own: an app session, passed by the agent as the optional
@@ -736,15 +827,16 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   lock as reads, lists the vault with `op item list` and refuses a title already there (`already_exists`), then runs
   `op item create --vault V --format json -` with a JSON template on stdin (`secrets/spawn.rs` takes stdin, so the
   value is not in argv, env or a file) and answers `{"created": {id, reference}}` or `{"error": ...}` (`create_failed`
-  for `op` failures). Only `id` is read from `op`'s answer; the line of `op`'s stderr forwarded on failure has the value and its JSON-escaped form replaced with `[redacted]` and is cut to one bounded line. Vault, title and field label must be ASCII letters, digits, space, `-`, `_` or `.` with no leading `-` or edge spaces, so lookalike and hidden characters never pass, `?`, `$` and `/` cannot bend the returned reference, and the case-insensitive duplicate check (archived items included, `--include-archive`) is exact; the gateway and the companion both refuse before any prompt. Once Touch ID approves, the title check and `op item create` run in a detached task with its own deadline that keeps the prompt lock, so a hangup or the request timeout cannot kill `op` mid-create; a gateway that loses the answer returns `unconfirmed` (not `refused`) and the CLI says the item may have been created and to check the vault. The CLI's admin client ignores proxy environment variables. There is no edit or delete
-  request. A companion from before this answers the request, which has no `reference`, with `not_allowed` /
+  for `op` failures). Only `id` is read from `op`'s answer; the line of `op`'s stderr forwarded on failure has the value and its JSON-escaped form replaced with `[redacted]` and is cut to one bounded line. Vault, title and field label must be ASCII letters, digits, space, `-`, `_` or `.` with no leading `-` or edge spaces, so lookalike and hidden characters never pass, `?`, `$` and `/` cannot bend the returned reference, and the case-insensitive duplicate check (archived items included, `--include-archive`) is exact; the gateway and the companion both refuse before any prompt. Once Touch ID approves, the title check and `op item create` run in a detached task with its own deadline that keeps the prompt lock, so a hangup or the request timeout cannot kill `op` mid-create; a gateway that loses the answer returns `unconfirmed` (not `refused`) and the CLI says the item may have been created and to check the vault. The CLI's admin client ignores proxy environment variables. A create never edits; changing an existing item is a
+  program write (see Program writes), which a companion allows only for its `write_vaults`, and nothing deletes. A
+  companion from before this answers the request, which has no `reference`, with `not_allowed` /
   `malformed request` (`wire::MALFORMED_REQUEST`); the gateway reports that as "does not support creating items"
 - Upstream connections and OAuth logins share one `Secrets` (the reader, its cache and the one `Companions`
   endpoint), so an OAuth `client_secret` reaches companions too, and `companion invite` lists its references
   with those in `headers` and `env`
 - Transport: iroh 1.3 (`tls-aws-lc-rs`, no portmapper), ALPN `codemode-mcp/companion/1`, one bidirectional
   stream per request carrying typed JSON (`{"reference"}` → `{"value"}` or `{"error": {code, message}}`, codes
-  `not_allowed`, `denied`, `read_failed`), bodies capped at 64 KiB both ways (a larger value is refused as
+  `not_allowed`, `denied`, `read_failed`; creates and writes add their own), bodies capped at 64 KiB both ways (a larger value is refused as
   `read_failed`). Only the companion advertises the ALPN; the gateway dials it, and accepts only pairing, only
   while an invite is open. `discovery = true` uses n0's relays and DNS, publishing each endpoint's addresses
   there; `false` dials only configured `addrs`
@@ -848,7 +940,7 @@ spokes as hub tools.
   `config init` needs `--hub`, since a hub needs the Mac's 1Password, Touch ID and Keychain
 - Transport: JSON over HTTP under `/hub/v1` on the hub's main listener, always spoke to hub; the hub never dials
   a spoke and nothing is discovered. Routes: `register`, `catalog`, `gate`, `call`, `approvals/wait`, `op/read`,
-  `op/find`, `op/config`, and for a spoke's own browser `browser/endpoint`, `browser/source`, `browser/value`,
+  `op/find`, `op/write`, `op/config`, and for a spoke's own browser `browser/endpoint`, `browser/source`, `browser/value`,
   `browser/handoff` and `browser/offers` (see Browser). The hub's phones do dial a spoke, at the takeover
   endpoint the hub lists to them. A spoke names itself in `x-codemode-spoke`, and every answer carries the hub's catalog
   version in `x-codemode-catalog`
@@ -902,8 +994,8 @@ spokes as hub tools.
   never joins another caller's batch. Both copies of a request are in the databases (sensitive ones excepted): after a restart the spoke
   follows its copies again and the hub restores the requests spokes asked. Only the hub's verdict settles a
   spoke's copy; the spoke's own approval page refuses it, even with a passkey enrolled there
-- 1Password values: `write_env`, `find_references` and `op inject`/`run`/`read`/`find` run on the spoke, and the
-  value is read and approved on the hub (`op/read`, `op/find`), whose prompts show the destination as
+- 1Password values: `write_env`, `find_references` and `op inject`/`run`/`read`/`find`/`write` run on the spoke,
+  and the value is read or written and approved on the hub (`op/read`, `op/find`, `op/write`), whose prompts show the destination as
   `<spoke>:<path>`, and every search prompt quotes the reason as `<spoke>: <reason>`, since a Mac or
   companion search prompt names only where it searches; values a program asked to keep are kept per spoke id, so two spokes with one name never
   share them. `{{ op://... }}` references in a spoke's own server config go to `op/config`; the owner
@@ -1462,6 +1554,11 @@ calls = [{ tool = "authenticate" }, { tool = "list_environments" }]
   takeover endpoint is listed only once the spoke reports it, up to `browser_report_secs` (30 s by default)
   after either machine starts, and a phone that cannot reach the spoke's addresses or relay sees its section
   as unreachable. A phone unpaired on the hub keeps its takeovers on a spoke until the spoke's next report
+- Program writes: how `op item get --format json` shows a passkey was not confirmed (no item with one was read),
+  so the refusal matches any `passkey` key or type in the JSON; if `op` leaves passkeys out of that JSON
+  entirely, a write to such an item would overwrite its passkey (restore it from the item's history). Whether
+  attached files survive a template edit was not confirmed either, so items with files are refused. Two Macs that
+  both approve one write at the same moment can each add a field or create an item that did not exist yet
 
 ## Open questions
 

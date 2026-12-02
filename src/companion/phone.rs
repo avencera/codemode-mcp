@@ -125,6 +125,23 @@ impl Companions {
         }
     }
 
+    /// Drops the phones' copies of every reference `stale` picks
+    pub fn unseal_for_phones_where(&self, stale: impl Fn(&str) -> bool) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let references = match store.sealed_references() {
+            Ok(references) => references,
+            Err(error) => {
+                tracing::warn!(%error, "could not list the phones' copies of values");
+                return;
+            }
+        };
+        for reference in references.iter().filter(|reference| stale(reference)) {
+            self.unseal_for_phones(reference);
+        }
+    }
+
     /// Seals `value` to every phone, replacing older copies; the value
     /// itself is not kept. Failures are logged: a phone without a fresh
     /// copy answers with the old one or not at all, and the read that

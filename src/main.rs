@@ -491,6 +491,30 @@ enum OpCommand {
         #[arg(long, value_parser = parse_keep)]
         keep: Option<u64>,
     },
+    /// Write values a program hands back to 1Password, such as an OAuth
+    /// token it just rotated, read from stdin, with one approval for all of
+    /// them
+    ///
+    /// With a reference, stdin is its value, minus one trailing newline.
+    /// With `--json`, stdin is an object of references to values, such as
+    /// `{"op://Private/X/access_token": "...", "op://Private/X/refresh_token":
+    /// "..."}`. Values are text, never in arguments or the environment, and
+    /// what is printed names references only
+    #[command(after_long_help = OP_WRITE_AFTER_HELP)]
+    Write {
+        /// The `op://vault/item/[section/]field` reference to set
+        #[arg(required_unless_present = "json", conflicts_with = "json")]
+        reference: Option<String>,
+        /// Read a JSON object of references and values from stdin
+        #[arg(long)]
+        json: bool,
+        /// Why the values are written; every prompt shows it
+        #[arg(long)]
+        reason: String,
+        /// Ask only this companion Mac, and not this Mac
+        #[arg(long)]
+        companion: Option<String>,
+    },
     /// Run a command with 1Password values in its environment only, like
     /// `op run`, with one approval for all of them
     ///
@@ -522,6 +546,20 @@ enum OpCommand {
 }
 
 /// Who `op read`, `op inject` and `op run` ask, shown under their `--help`
+const OP_WRITE_AFTER_HELP: &str = "\
+Who approves: while the owner is at this Mac and the vault is in `[secrets] write_vaults`, its own \
+Touch ID prompt names every reference and the reason, and this Mac's `op` writes them. Companion Macs \
+whose `write_vaults` list the vault are asked 5 seconds later, or at once while the owner is away. \
+Phones cannot write. On a spoke, the hub's Macs approve and write. Every write asks; nothing is \
+reused from earlier approvals.
+
+What it does: each field named is set, keeping its type; a field the item lacks is added as a \
+concealed field (in the named section, created if needed), and an item the vault lacks is created \
+as an API credential. 1Password's item history keeps every older value. Items holding a passkey or \
+an attached file are refused. Writing the same values again changes nothing but the history, so a \
+write that failed or went unconfirmed can be run again. Afterwards the daemon forgets what it held \
+for the references, so the next read gets the new values.";
+
 const OP_AFTER_HELP: &str = "\
 Who approves: while the owner is at this Mac, its own Touch ID prompt names every value and the \
 program's reason, and this Mac's `op` reads them. The phone and companion Macs are asked 5 seconds \
@@ -850,13 +888,32 @@ async fn service_command(
 /// The secret on stdin, minus one trailing newline; empty input is refused
 /// and the text of the secret appears in no message
 fn read_secret_from_stdin() -> Result<String> {
-    if std::io::stdin().is_terminal() {
-        bail!("pipe the secret in on stdin, e.g. `pbpaste | codemode-mcp companion create ...`");
-    }
+    read_stdin_value("`pbpaste | codemode-mcp companion create ...`")
+}
 
+/// Stdin as UTF-8 text minus one trailing newline, refusing a terminal,
+/// empty input and anything longer than a value may be; `example` shows how
+/// to pipe it in
+fn read_stdin_value(example: &str) -> Result<String> {
     // escaping only grows a value, so anything longer than the escaped limit
     // is refused without reading the rest of an endless pipe
-    let limit = codemode_mcp::secrets::MAX_ITEM_VALUE_JSON_BYTES;
+    let text = read_stdin_text(codemode_mcp::secrets::MAX_ITEM_VALUE_JSON_BYTES, example)?;
+    let value = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text);
+    if value.is_empty() {
+        bail!("nothing on stdin; pipe the secret in, e.g. {example}");
+    }
+
+    Ok(value.to_owned())
+}
+
+/// Stdin as UTF-8 text of at most `limit` bytes, refusing a terminal
+fn read_stdin_text(limit: usize, example: &str) -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        bail!("pipe the secret in on stdin, e.g. {example}");
+    }
     let mut bytes = Vec::new();
     std::io::stdin()
         .lock()
@@ -864,20 +921,145 @@ fn read_secret_from_stdin() -> Result<String> {
         .read_to_end(&mut bytes)
         .wrap_err("cannot read the secret from stdin")?;
     if bytes.len() > limit {
-        bail!("the secret on stdin is over {} KiB", limit / 1024);
-    }
-    let text = String::from_utf8(bytes).map_err(|_| eyre!("the secret on stdin is not UTF-8"))?;
-    let value = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(&text);
-    if value.is_empty() {
-        bail!(
-            "nothing on stdin; pipe the secret in, e.g. `pbpaste | codemode-mcp companion create ...`"
-        );
+        bail!("the input on stdin is over {} KiB", limit / 1024);
     }
 
-    Ok(value.to_owned())
+    String::from_utf8(bytes).map_err(|_| eyre!("the input on stdin is not UTF-8"))
+}
+
+/// The values of `op write --json`: a JSON object of references to text,
+/// in its order, refusing a reference named twice and a value that is not a
+/// string, and never quoting a value in an error
+struct WriteMap(Vec<companion::WriteValue>);
+
+impl<'de> serde::Deserialize<'de> for WriteMap {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = WriteMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object of op:// references to string values")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<WriteMap, A::Error> {
+                let mut values: Vec<companion::WriteValue> = Vec::new();
+                while let Some(reference) = map.next_key::<String>()? {
+                    let value = map.next_value::<serde_json::Value>()?;
+                    let serde_json::Value::String(value) = value else {
+                        return Err(serde::de::Error::custom(format!(
+                            "the value for {reference} is not a string"
+                        )));
+                    };
+                    if values.iter().any(|earlier| earlier.reference == reference) {
+                        return Err(serde::de::Error::custom(format!(
+                            "{reference} is named twice"
+                        )));
+                    }
+                    values.push(companion::WriteValue { reference, value });
+                }
+
+                Ok(WriteMap(values))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// Asks the daemon to write the values, which asks the owner, and prints
+/// what was written; exits 1 when it was not, or may not have been
+async fn op_write(
+    config: &Config,
+    reference: Option<String>,
+    json: bool,
+    reason: String,
+    companion: Option<String>,
+) -> Result<()> {
+    let values = match (reference, json) {
+        (Some(reference), false) => vec![companion::WriteValue {
+            reference: reference.trim().to_owned(),
+            value: read_stdin_value(
+                "`printf %s \"$TOKEN\" | codemode-mcp op write REFERENCE ...`",
+            )?,
+        }],
+        (None, true) => {
+            let text = read_stdin_text(
+                companion::MAX_BODY_BYTES,
+                "`echo '{\"op://...\": \"...\"}' | codemode-mcp op write --json ...`",
+            )?;
+            // serde's own messages could quote what failed to parse, which
+            // may be a value, so only its position is shown; inside an object
+            // the only data errors are the map's own, which name references
+            if !text.trim_start().starts_with('{') {
+                bail!("stdin must hold a JSON object of op:// references to values");
+            }
+            let map: WriteMap = serde_json::from_str(&text).map_err(|error| {
+                if error.is_data() {
+                    eyre!("the JSON on stdin is not usable: {error}")
+                } else {
+                    eyre!(
+                        "the JSON on stdin is malformed at line {} column {}",
+                        error.line(),
+                        error.column()
+                    )
+                }
+            })?;
+            map.0
+        }
+        _ => bail!("give one reference, or --json"),
+    };
+    let count = values.len();
+    let noun = if count == 1 { "value" } else { "values" };
+    eprintln!(
+        "Asking the owner to approve writing {count} {noun} to 1Password: Touch ID on this Mac or a \
+         companion Mac..."
+    );
+    let request = admin::OpWriteRequest {
+        values,
+        reason: Some(reason),
+        companion,
+    };
+    let response: admin::OpWriteResponse =
+        match admin_post_as_owner(config, "/admin/op/write", &request).await {
+            Ok(response) => response,
+            Err(error) if may_have_reached_daemon(&error) => {
+                return Err(error.wrap_err(
+                    "the daemon did not answer, so the values may have been written; check the \
+                     items in 1Password, or run the same write again",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+
+    match response {
+        admin::OpWriteResponse::Written { source, written } => {
+            eprintln!("Approved and written on {source}");
+            for done in written {
+                let what = match done.outcome {
+                    companion::WriteOutcome::Set => "set",
+                    companion::WriteOutcome::Added => "added",
+                    companion::WriteOutcome::Created => "created",
+                };
+                println!("{what} {}", done.reference);
+            }
+
+            Ok(())
+        }
+        admin::OpWriteResponse::Invalid { message } => bail!("refused: {message}"),
+        admin::OpWriteResponse::Denied { message } => bail!("denied, nothing written: {message}"),
+        admin::OpWriteResponse::Failed { message } => bail!("not written: {message}"),
+        admin::OpWriteResponse::Unconfirmed { message } => {
+            bail!(
+                "the values may have been written: {message}\nCheck the items in 1Password, or \
+                 run the same write again"
+            )
+        }
+    }
 }
 
 async fn companion_command(
@@ -2415,6 +2597,12 @@ async fn op_command(config: &Config, command: OpCommand) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&printed)?);
         }
+        OpCommand::Write {
+            reference,
+            json,
+            reason,
+            companion,
+        } => op_write(config, reference, json, reason, companion).await?,
         OpCommand::Inject {
             in_file,
             out_file,

@@ -532,6 +532,10 @@ pub struct SecretsConfig {
     /// while its app is open
     #[serde(default)]
     pub apns: Option<ApnsConfig>,
+    /// The vaults `codemode-mcp op write` may change through this Mac's own
+    /// `op`; empty, this Mac writes to none (companions keep their own list)
+    #[serde(default)]
+    pub write_vaults: Vec<String>,
 }
 
 impl Default for SecretsConfig {
@@ -544,6 +548,7 @@ impl Default for SecretsConfig {
             companions: Vec::new(),
             phones: Vec::new(),
             apns: None,
+            write_vaults: Vec::new(),
         }
     }
 }
@@ -563,6 +568,7 @@ pub fn is_mac_name(name: &str) -> bool {
 impl SecretsConfig {
     fn validate(&self) -> Result<(), ConfigError> {
         require_absolute_identity("secrets", self.identity_file.as_deref())?;
+        check_vault_names("secrets.write_vaults", &self.write_vaults)?;
 
         // companions and phones share one namespace: read errors name the
         // source that failed
@@ -688,10 +694,15 @@ pub struct CompanionConfig {
     /// Name of the gateway Mac, shown in the Touch ID prompt
     #[serde(default = "default_gateway_name")]
     pub gateway_name: String,
-    /// The vaults this companion creates items in for the gateway; empty, it
-    /// creates none. Items are only ever created, never edited or deleted
+    /// The vaults this companion creates items in for `companion create`;
+    /// empty, it creates none. A create never changes an existing item
     #[serde(default)]
     pub create_vaults: Vec<String>,
+    /// The vaults this companion writes program values to for `op write`,
+    /// overwriting fields, adding them and creating items; empty, it writes
+    /// to none
+    #[serde(default)]
+    pub write_vaults: Vec<String>,
     /// Fixed address to bind instead of a random port
     #[serde(default)]
     pub listen: Option<SocketAddr>,
@@ -716,15 +727,8 @@ impl CompanionConfig {
                 "companion.gateway_name must be 1 to {MAX_MAC_NAME_CHARS} characters on one line"
             )));
         }
-        for vault in &self.create_vaults {
-            if !crate::secrets::is_item_name(vault) {
-                return Err(ConfigError::Invalid(
-                    "companion.create_vaults entries must be vault names: ASCII letters, \
-                     digits, spaces, `-`, `_` or `.`, no leading `-`, no leading or trailing space"
-                        .into(),
-                ));
-            }
-        }
+        check_vault_names("companion.create_vaults", &self.create_vaults)?;
+        check_vault_names("companion.write_vaults", &self.write_vaults)?;
 
         Ok(())
     }
@@ -733,6 +737,22 @@ impl CompanionConfig {
     pub fn allows_create(&self, vault: &str) -> bool {
         self.create_vaults.iter().any(|allowed| allowed == vault)
     }
+}
+
+/// Refuses a vault list entry that is not a plain vault name, as a create or
+/// a write names it
+fn check_vault_names(key: &str, vaults: &[String]) -> Result<(), ConfigError> {
+    if vaults
+        .iter()
+        .all(|vault| crate::secrets::is_item_name(vault))
+    {
+        return Ok(());
+    }
+
+    Err(ConfigError::Invalid(format!(
+        "{key} entries must be vault names: ASCII letters, digits, spaces, `-`, `_` or `.`, no \
+         leading `-`, no leading or trailing space"
+    )))
 }
 
 fn default_discovery() -> bool {

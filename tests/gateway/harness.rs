@@ -817,6 +817,35 @@ impl Harness {
         ))
     }
 
+    /// [`Self::cli`] with `stdin` piped in, as a program hands the CLI a
+    /// value
+    pub async fn cli_with_stdin(
+        &self,
+        args: &[&str],
+        stdin: &[u8],
+    ) -> Result<(bool, String, String), Box<dyn Error>> {
+        use tokio::io::AsyncWriteExt;
+
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_codemode-mcp"))
+            .arg("--config")
+            .arg(self.cli_config()?)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut pipe) = child.stdin.take() {
+            pipe.write_all(stdin).await?;
+        }
+        let output = child.wait_with_output().await?;
+
+        Ok((
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        ))
+    }
+
     /// Posts JSON to the admin listener
     pub async fn admin_json(
         &self,
@@ -834,6 +863,7 @@ impl Harness {
             || path == "/admin/companion/trust"
             || path == "/admin/op/read"
             || path == "/admin/op/find"
+            || path == "/admin/op/write"
             || path == "/admin/secrets/forget"
         {
             request = request.header(

@@ -8,15 +8,19 @@ use tokio::{sync::Mutex, task::JoinHandle};
 use super::{
     ALPN, ASK_TIMEOUT, CompanionCreateRequest, CompanionCreateResponse, CompanionErrorCode,
     CompanionFault, CompanionFindRequest, CompanionFindResponse, CompanionProgramRequest,
-    CompanionRequest, CompanionResponse, FindQuery, Found, HANDSHAKE_TIMEOUT, Hangup,
-    IdentityError, MALFORMED_REQUEST, MAX_BODY_BYTES, MAX_FIND_QUERIES, NewItem, ProgramBatch,
-    ProgramValue, Role, bind_endpoint, load_or_create, program,
+    CompanionRequest, CompanionResponse, CompanionWriteRequest, CompanionWriteResponse, FindQuery,
+    Found, HANDSHAKE_TIMEOUT, Hangup, IdentityError, MALFORMED_REQUEST, MAX_BODY_BYTES,
+    MAX_FIND_QUERIES, NewItem, ProgramBatch, ProgramValue, Role, WRITE_DEADLINE, WriteBatch,
+    bind_endpoint, load_or_create, program, write::listed_vaults,
 };
 use crate::{
     config::CompanionConfig,
     mac::{Mac, TouchId},
     prompt,
-    secrets::{CreateError, OnePassword, check_new_item, is_reference},
+    secrets::{
+        CreateError, OnePassword, check_new_item, is_reference,
+        write::{WriteError, Writes},
+    },
 };
 
 /// Cancel button of the Touch ID prompt; pressing it denies the read
@@ -113,8 +117,8 @@ struct Companion {
     config: CompanionConfig,
     mac: Option<Arc<dyn Mac>>,
     onepassword: OnePassword,
-    /// Held from the Touch ID prompt to the end of the read or create, so
-    /// prompts never stack
+    /// Held from the Touch ID prompt to the end of the read, create or
+    /// write, so prompts never stack
     one_at_a_time: Arc<Mutex<()>>,
 }
 
@@ -172,6 +176,8 @@ impl Companion {
     async fn dispatch(self: &Arc<Self>, body: &[u8]) -> Vec<u8> {
         let bytes = if let Ok(create) = serde_json::from_slice::<CompanionCreateRequest>(body) {
             serde_json::to_vec(&self.create(create.create).await)
+        } else if let Ok(write) = serde_json::from_slice::<CompanionWriteRequest>(body) {
+            serde_json::to_vec(&self.write(write.write).await)
         } else if let Ok(read) = serde_json::from_slice::<CompanionProgramRequest>(body) {
             serde_json::to_vec(&self.program_read(read.program_read).await)
         } else if let Ok(find) = serde_json::from_slice::<CompanionFindRequest>(body) {
@@ -281,6 +287,122 @@ impl Companion {
             CompanionCreateResponse::Error(CompanionFault {
                 code: CompanionErrorCode::CreateUnconfirmed,
                 message: "the create stopped unexpectedly".to_owned(),
+            })
+        })
+    }
+
+    /// Answers a program's write: refuses vaults not in `write_vaults`
+    /// before asking, then one Touch ID prompt naming every reference and
+    /// the reason, then `op` sets each value; once approved, the write runs
+    /// to the end even if the gateway hangs up
+    async fn write(self: &Arc<Self>, batch: WriteBatch) -> CompanionWriteResponse {
+        let fault =
+            |code, message: String| CompanionWriteResponse::Error(CompanionFault { code, message });
+
+        let writes = match Writes::parse(&batch.values) {
+            Ok(writes) => writes,
+            Err(reason) => {
+                tracing::warn!(%reason, "refused a malformed write");
+
+                return fault(CompanionErrorCode::NotAllowed, reason);
+            }
+        };
+        let refused: Vec<&str> = writes
+            .vaults()
+            .into_iter()
+            .filter(|vault| {
+                !self
+                    .config
+                    .write_vaults
+                    .iter()
+                    .any(|allowed| allowed == vault)
+            })
+            .collect();
+        if !refused.is_empty() {
+            tracing::warn!(?refused, "refused to write to vaults that are not allowed");
+
+            return fault(
+                CompanionErrorCode::NotAllowed,
+                format!(
+                    "{} not in this companion's write_vaults",
+                    listed_vaults(&refused)
+                ),
+            );
+        }
+        let reason = program::clean_reason(batch.reason.as_deref());
+        let references = writes.references();
+
+        // a second request waits for the first prompt's answer
+        let turn = Arc::clone(&self.one_at_a_time).lock_owned().await;
+
+        // only the owner's own refusal is `denied`; a Mac that cannot ask
+        // leaves the others asking
+        let Some(mac) = &self.mac else {
+            return fault(
+                CompanionErrorCode::WriteFailed,
+                "Touch ID is unavailable on this machine".to_owned(),
+            );
+        };
+        let text =
+            prompt::write_prompt_text(&references, &self.config.gateway_name, reason.as_deref());
+        match mac.touch_id(&text, CANCEL_TITLE).await {
+            TouchId::Approved => {}
+            TouchId::Review => {
+                tracing::info!(?references, "write denied on this Mac");
+
+                return fault(CompanionErrorCode::Denied, "denied on this Mac".to_owned());
+            }
+            TouchId::Away => {
+                return fault(
+                    CompanionErrorCode::WriteFailed,
+                    "the prompt was taken down; the owner seems away from this Mac".to_owned(),
+                );
+            }
+            TouchId::Unavailable => {
+                return fault(
+                    CompanionErrorCode::WriteFailed,
+                    "Touch ID is unavailable on this Mac".to_owned(),
+                );
+            }
+        }
+
+        // from here on values may be written, so the work must not be
+        // cancelled when the gateway hangs up or the request times out. The
+        // task keeps the turn until it ends
+        let companion = Arc::clone(self);
+        let written = tokio::spawn(async move {
+            let _turn = turn;
+            let written = companion
+                .onepassword
+                .write_detached(&writes, WRITE_DEADLINE)
+                .await;
+
+            match written {
+                Ok(written) => {
+                    tracing::info!(?references, "write approved and done");
+
+                    CompanionWriteResponse::Written(written)
+                }
+                Err(WriteError::Failed(message)) => {
+                    tracing::warn!(?references, %message, "write failed on this Mac");
+
+                    fault(CompanionErrorCode::WriteFailed, message)
+                }
+                Err(WriteError::Unconfirmed(message)) => {
+                    tracing::warn!(?references, %message, "write not confirmed on this Mac");
+
+                    fault(CompanionErrorCode::WriteUnconfirmed, message)
+                }
+            }
+        })
+        .await;
+
+        written.unwrap_or_else(|error| {
+            tracing::warn!(%error, "write task failed");
+
+            CompanionWriteResponse::Error(CompanionFault {
+                code: CompanionErrorCode::WriteUnconfirmed,
+                message: "the write stopped unexpectedly".to_owned(),
             })
         })
     }

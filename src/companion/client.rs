@@ -89,6 +89,23 @@ pub enum CompanionFailure {
         /// What went wrong
         detail: String,
     },
+    /// The companion predates program writes
+    #[error("{name} does not support writing; update codemode-mcp there")]
+    WriteUnsupported {
+        /// Companion name
+        name: String,
+    },
+    /// A write got no answer, so the values may be written
+    #[error(
+        "gave no confirmation ({detail}); the values may have been written, check the items in \
+         1Password"
+    )]
+    WriteUnconfirmed {
+        /// Companion name
+        name: String,
+        /// What went wrong
+        detail: String,
+    },
     /// No single companion could be picked to create an item
     #[error("{0}")]
     Choose(String),

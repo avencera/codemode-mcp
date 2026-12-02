@@ -42,7 +42,10 @@ use super::{
     WaitAnswer, WaitFor,
 };
 use crate::{
-    admin::{OpFindRequest, op_find_response, op_read_response},
+    admin::{
+        OpFindRequest, OpWriteRequest, op_find_response, op_read_response, op_write_response,
+        write_ask,
+    },
     approvals::{
         AdminAction, AdminRequest, Approvals, Gate, GateRequest, OwnerRequest, RemoteGate,
         SPOKE_SECRETS, Verdict, Waiting, confirmation_code, hex,
@@ -906,6 +909,7 @@ pub fn router(hub: Arc<Hub>, stopping: CancellationToken) -> Router {
         .route(&format!("{API}/approvals/wait"), post(wait))
         .route(&format!("{API}/op/read"), post(op_read))
         .route(&format!("{API}/op/find"), post(op_find))
+        .route(&format!("{API}/op/write"), post(op_write))
         .route(&format!("{API}/op/config"), post(op_config))
         .route(&format!("{API}/browser/endpoint"), post(browser_endpoint))
         .route(&format!("{API}/browser/source"), post(browser_source))
@@ -1098,6 +1102,30 @@ async fn op_find(
         .await;
 
     Json(op_find_response(answer)).into_response()
+}
+
+/// A spoke program's write, approved on the hub's Macs and written there;
+/// every prompt quotes the reason after the spoke's name
+async fn op_write(
+    State(hub): State<Arc<Hub>>,
+    Extension(spoke): Extension<StoredSpoke>,
+    request: Result<Json<OpWriteRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = request else {
+        return crate::admin::unreadable_write(request.err());
+    };
+    let ask = match write_ask(request, |reason| spoke_reason(&spoke, Some(reason))) {
+        Ok(ask) => ask,
+        Err(refused) => return Json(refused).into_response(),
+    };
+    let answer = hub
+        .gateway
+        .secrets()
+        .onepassword
+        .write_for_program(&ask)
+        .await;
+
+    Json(op_write_response(answer)).into_response()
 }
 
 async fn op_config(

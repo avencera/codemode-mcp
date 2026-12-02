@@ -11,6 +11,7 @@ pub mod handoff;
 pub mod key_store;
 mod logs;
 mod spawn;
+pub mod write;
 
 pub use find::{FindError, LoginPart, SavedLogin};
 pub use logs::{RedactingMakeWriter, redacting_logs};
@@ -100,7 +101,8 @@ impl Secrets {
         ));
         let onepassword = OnePassword::new(config.op.clone())
             .with_companions(Arc::clone(&companions), presence)
-            .with_approved(approved);
+            .with_approved(approved)
+            .with_write_vaults(config.write_vaults.clone());
 
         Self {
             onepassword,
@@ -242,6 +244,48 @@ pub fn is_reference(text: &str) -> bool {
         (3..=4).contains(&segments.len())
             && segments.iter().all(|segment| !segment.trim().is_empty())
     })
+}
+
+/// Whether the cached reference `cached` may read a field one of `written`
+/// changed: in the same vault, the same item, whatever names the section
+/// and field (a field's id and its label read the same value), or the same
+/// field name, whatever names the item (its id and its title read the same
+/// item). Names match without regard to case, and a vault or item named by
+/// something shaped like an id matches any
+///
+/// Errs toward forgetting: dropping an unrelated value only costs another
+/// approved read, while keeping a stale one hands out a spent credential
+pub fn written_over(cached: &str, written: &[String]) -> bool {
+    /// The vault, the item and the field, without any `?attribute=` query
+    fn parts(reference: &str) -> Option<(&str, &str, &str)> {
+        let path = reference.trim().strip_prefix("op://")?;
+        let path = path.split_once('?').map_or(path, |(path, _)| path);
+        let mut parts = path.split('/');
+
+        Some((parts.next()?, parts.next()?, path.rsplit('/').next()?))
+    }
+    let same = |left: &str, right: &str| {
+        left.eq_ignore_ascii_case(right) || looks_like_id(left) || looks_like_id(right)
+    };
+
+    let Some((vault, title, field)) = parts(cached) else {
+        return false;
+    };
+    written.iter().filter_map(|reference| parts(reference)).any(
+        |(written_vault, written_title, written_field)| {
+            same(vault, written_vault)
+                && (same(title, written_title) || field.eq_ignore_ascii_case(written_field))
+        },
+    )
+}
+
+/// Whether `name` has the shape of a 1Password id: 26 lowercase ASCII
+/// letters and digits, as `op` gives vaults, items, sections and fields
+pub fn looks_like_id(name: &str) -> bool {
+    name.len() == 26
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
 }
 
 /// `secret` as it appears in text a library or an authorization server may
@@ -894,6 +938,11 @@ pub struct OnePassword {
     finds: Arc<FindBatches>,
     /// On a spoke, the hub that approves and reads every value
     hub: Option<Arc<HubClient>>,
+    /// The vaults a program's write may change through this Mac's `op`
+    write_vaults: Arc<[String]>,
+    /// Held while this Mac's `op` writes, so two writes to one item never
+    /// interleave their read and edit
+    writing: Arc<Mutex<()>>,
 }
 
 /// The keep grants and approved finds, and how many times they were
@@ -943,7 +992,18 @@ impl OnePassword {
             on_mac: None,
             finds: Arc::default(),
             hub: None,
+            write_vaults: Arc::new([]),
+            writing: Arc::default(),
         }
+    }
+
+    /// Lets a program's write change items in `vaults` through this Mac's
+    /// own `op` (`[secrets] write_vaults`)
+    #[must_use]
+    pub fn with_write_vaults(mut self, vaults: Vec<String>) -> Self {
+        self.write_vaults = vaults.into();
+
+        self
     }
 
     /// Has the hub approve and read every value, as on a spoke: a config's
@@ -1081,6 +1141,34 @@ impl OnePassword {
         kept.forgotten += 1;
 
         count
+    }
+
+    /// Forgets what this process holds for `references`, which a program
+    /// just wrote: the config cache (so the next restart hands nothing old
+    /// to the next daemon), every value kept for programs under any
+    /// destination, and the copies sealed to the phones; reads approved
+    /// while this ran keep nothing, as after [`Self::forget`]
+    ///
+    /// A cached reference is dropped when it may name a written field by
+    /// another spelling (see [`written_over`]), so a copy read through the
+    /// item's id or in another case does not outlive the write
+    pub async fn forget_written(&self, references: &[String]) {
+        let stale = |cached: &str| written_over(cached, references);
+        self.known.lock().await.retain(|cached, _| !stale(cached));
+        {
+            let mut kept = self.kept.lock().await;
+            kept.grants.retain(|(_, cached), _| !stale(cached));
+            kept.forgotten += 1;
+        }
+        if let Some(companions) = &self.companions {
+            companions.unseal_for_phones_where(stale);
+        }
+    }
+
+    /// Whether a program's write may change items in `vault` through this
+    /// Mac's own `op`, matched exactly
+    pub(crate) fn allows_write(&self, vault: &str) -> bool {
+        self.write_vaults.iter().any(|allowed| allowed == vault)
     }
 
     /// The companions and phones this reader asks, when it has any
@@ -1586,7 +1674,7 @@ impl OnePassword {
                     "json",
                 ],
                 None,
-                &item.value,
+                &[&item.value],
             )
             .await?;
         let listed: Vec<serde_json::Value> =
@@ -1633,7 +1721,7 @@ impl OnePassword {
                     "-",
                 ],
                 Some(&template),
-                &item.value,
+                &[&item.value],
             )
             .await
             // once `op` has the template, running out of time or losing its
@@ -1660,14 +1748,14 @@ impl OnePassword {
     }
 
     /// Runs `op` and returns its stdout; failures carry one bounded line of
-    /// `op`'s error output with `value` and its JSON-escaped form replaced,
-    /// never its stdout
+    /// `op`'s error output with each of `secrets` and its JSON-escaped form
+    /// replaced, never its stdout
     async fn run(
         &self,
         command: &'static str,
         args: &[&str],
         stdin: Option<&[u8]>,
-        value: &str,
+        secrets: &[&str],
     ) -> Result<Vec<u8>, CreateError> {
         let output = tokio::time::timeout(READ_TIMEOUT, spawn::output(&self.program, args, stdin))
             .await
@@ -1695,13 +1783,21 @@ impl OnePassword {
             });
         }
         if !output.status.success() {
-            let escaped = serde_json::to_string(value).unwrap_or_default();
-            let escaped = escaped.trim_matches('"');
             // a value that spans lines is redacted before the first line is
-            // taken, and escaped form first because it may contain the raw one
+            // taken, the longest first so a shorter one inside it cannot
+            // leave the rest showing, and the escaped form first because it
+            // may contain the raw one
+            let mut secrets: Vec<&str> = secrets
+                .iter()
+                .copied()
+                .filter(|secret| !secret.is_empty())
+                .collect();
+            secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
             let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            if !value.is_empty() {
-                stderr = stderr.replace(escaped, REDACTED).replace(value, REDACTED);
+            for secret in secrets {
+                let escaped = serde_json::to_string(secret).unwrap_or_default();
+                let escaped = escaped.trim_matches('"');
+                stderr = stderr.replace(escaped, REDACTED).replace(secret, REDACTED);
             }
             let line = stderr
                 .lines()
@@ -2035,6 +2131,36 @@ impl Redactor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_write_forgets_every_spelling_of_the_items_it_changed() {
+        let written = ["op://Private/XPost API Key/refresh_token".to_owned()];
+        let id = "abcdefghijklmnopqrstuvwxyz";
+        for stale in [
+            "op://Private/XPost API Key/refresh_token",
+            // an item id of any shape reads the same field
+            "op://Private/xpost1/refresh_token",
+            "op://private/xpost api key/REFRESH_TOKEN",
+            // a field's id and its label read the same value
+            "op://Private/XPost API Key/password",
+            "op://Private/XPost API Key/oauth/token?attribute=otp",
+            &format!("op://Private/{id}/refresh_token"),
+            &format!("op://{id}/XPost API Key/refresh_token"),
+        ] {
+            assert!(super::written_over(stale, &written), "{stale}");
+        }
+        // another field name forgotten only for the written item
+        assert!(super::written_over(
+            "op://Private/Other Item/refresh_token",
+            &written
+        ));
+        for kept in [
+            "op://Private/Other Item/password",
+            "op://Work/XPost API Key/refresh_token",
+        ] {
+            assert!(!super::written_over(kept, &written), "{kept}");
+        }
+    }
+
     use super::*;
 
     #[test]

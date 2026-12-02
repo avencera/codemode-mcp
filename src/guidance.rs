@@ -88,7 +88,9 @@ macro_rules! onepassword_rule {
          exact bytes, since env files, templates and `op run` take text only. The user approves each batch once, with Touch ID on \
          this Mac or on their phone or other Mac, and sees the file it goes to; add `--keep 15m` (or \
          `keep_minutes`) only when the next few commands send the same values to the same file or \
-         command. Prefer all of these to \
+         command. A program that rotates a credential, such as an OAuth refresh token, writes the \
+         new value back with `codemode-mcp op write REFERENCE --reason WHY`, the value on stdin \
+         (`--json` for an object of several), never in its arguments. Prefer all of these to \
          `op`, which only works while the user is at this Mac. The `onepassword` tools here cover \
          1Password Environments only, not vault items."
     };

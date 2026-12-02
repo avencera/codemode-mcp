@@ -693,6 +693,55 @@ pub enum OpFindResponse {
     },
 }
 
+/// Body of `POST /admin/op/write`: values a program hands back to
+/// 1Password, written on this Mac or a companion Mac once the owner
+/// approves, or on a spoke, on the hub
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OpWriteRequest {
+    /// Each `op://vault/item/[section/]field` reference and the text it is
+    /// set to
+    pub values: Vec<companion::WriteValue>,
+    /// Why, shown quoted in every prompt; required
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Ask only this companion Mac
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion: Option<String>,
+}
+
+/// Answer of `POST /admin/op/write`; names references, never values
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpWriteResponse {
+    /// Every value is stored
+    Written {
+        /// `this Mac`, or the companion that wrote them
+        source: String,
+        /// One entry per reference, in the order given
+        written: Vec<companion::WrittenReference>,
+    },
+    /// The request was refused before anyone was asked
+    Invalid {
+        /// Why
+        message: String,
+    },
+    /// The owner said no; nothing was written
+    Denied {
+        /// Where
+        message: String,
+    },
+    /// Nothing was written, or, as the message says, only part of it
+    Failed {
+        /// Each Mac's reason
+        message: String,
+    },
+    /// The values may have been written; check the items
+    Unconfirmed {
+        /// What went wrong
+        message: String,
+    },
+}
+
 /// Answer of `POST /admin/secrets/forget`
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ForgetSecretsResponse {
@@ -786,6 +835,7 @@ pub fn router(app: &App) -> Router {
         .route("/admin/companion/create", post(companion_create))
         .route("/admin/op/read", post(op_read))
         .route("/admin/op/find", post(op_find))
+        .route("/admin/op/write", post(op_write))
         .route("/admin/secrets/forget", post(forget_secrets))
         .route("/admin/oauth/login", post(oauth_login))
         .route("/admin/oauth/status", post(oauth_status))
@@ -1426,6 +1476,115 @@ impl OpReadResponse {
             Self::Invalid { message } => Err(companion::ProgramReadError::Invalid(message)),
             Self::Denied { message } => Err(companion::ProgramReadError::Denied(message)),
             Self::Failed { message } => Err(companion::ProgramReadError::Failed(message)),
+        }
+    }
+}
+
+/// Writes values a program hands back, such as `codemode-mcp op write`
+///
+/// The body holds values and the route changes 1Password, so it needs the
+/// owner proof; each write still waits for the owner's Touch ID on a Mac
+async fn op_write(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    request: Result<Json<OpWriteRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(refused) = state.not_owner(&headers, "/admin/op/write") {
+        return refused;
+    }
+    let Ok(Json(request)) = request else {
+        return unreadable_write(request.err());
+    };
+    let ask = match write_ask(request, |reason| reason) {
+        Ok(ask) => ask,
+        Err(refused) => return Json(refused).into_response(),
+    };
+    let answer = state
+        .gateway
+        .secrets()
+        .onepassword
+        .write_for_program(&ask)
+        .await;
+
+    Json(op_write_response(answer)).into_response()
+}
+
+/// The answer to a write body that is not an [`OpWriteRequest`]
+///
+/// The extractor's own message can quote part of the body, which holds the
+/// values, so only its status is kept
+pub fn unreadable_write(rejection: Option<axum::extract::rejection::JsonRejection>) -> Response {
+    let status = rejection.map_or(StatusCode::BAD_REQUEST, |rejection| rejection.status());
+
+    (
+        status,
+        Json(OpWriteResponse::Invalid {
+            message: "the write request is not a JSON object of `values` (each a `reference` \
+                      and a text `value`), a `reason` and an optional `companion`"
+                .to_owned(),
+        }),
+    )
+        .into_response()
+}
+
+/// The write `request` asks for, checked before anyone is asked, with its
+/// reason as `place_reason` makes it (a hub names the spoke in it)
+pub fn write_ask(
+    request: OpWriteRequest,
+    place_reason: impl FnOnce(String) -> String,
+) -> Result<companion::WriteAsk, OpWriteResponse> {
+    let invalid = |message: String| OpWriteResponse::Invalid { message };
+    let writes = crate::secrets::write::Writes::parse(&request.values).map_err(invalid)?;
+    let Some(reason) = request.reason.filter(|reason| !reason.trim().is_empty()) else {
+        return Err(invalid(
+            "a write needs a reason, which every prompt shows".to_owned(),
+        ));
+    };
+
+    Ok(companion::WriteAsk {
+        writes,
+        reason: Some(place_reason(reason)),
+        companion: request.companion,
+    })
+}
+
+/// The answer of a program write, as `/admin/op/write` and a hub send it
+pub fn op_write_response(
+    answer: Result<companion::ProgramWritten, companion::ProgramWriteError>,
+) -> OpWriteResponse {
+    match answer {
+        Ok(done) => OpWriteResponse::Written {
+            source: done.source,
+            written: done.written,
+        },
+        Err(failure) => {
+            tracing::info!(%failure, "program write did not finish");
+            let message = failure.to_string();
+            match failure {
+                companion::ProgramWriteError::Invalid(_) => OpWriteResponse::Invalid { message },
+                companion::ProgramWriteError::Denied(_) => OpWriteResponse::Denied { message },
+                companion::ProgramWriteError::Failed(_) => OpWriteResponse::Failed { message },
+                companion::ProgramWriteError::Unconfirmed(_) => {
+                    OpWriteResponse::Unconfirmed { message }
+                }
+            }
+        }
+    }
+}
+
+impl OpWriteResponse {
+    /// The program write this answer carries, as a spoke hears its hub's
+    pub fn into_program_written(
+        self,
+    ) -> Result<companion::ProgramWritten, companion::ProgramWriteError> {
+        match self {
+            Self::Written { source, written } => Ok(companion::ProgramWritten { source, written }),
+            Self::Invalid { message } => Err(companion::ProgramWriteError::Invalid(message)),
+            Self::Denied { message } => Err(companion::ProgramWriteError::Denied(message)),
+            Self::Failed { message } => Err(companion::ProgramWriteError::Failed(message)),
+            Self::Unconfirmed { message } => {
+                Err(companion::ProgramWriteError::Unconfirmed(message))
+            }
         }
     }
 }

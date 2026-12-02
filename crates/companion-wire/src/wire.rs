@@ -169,7 +169,7 @@ pub struct FoundField {
 #[serde(rename_all = "snake_case")]
 pub enum CompanionErrorCode {
     /// The request was malformed or named no reference, or asked for an
-    /// item in a vault the companion does not create in
+    /// item in a vault the companion does not create in or write to
     NotAllowed,
     /// The owner did not approve on the companion Mac
     Denied,
@@ -182,6 +182,12 @@ pub enum CompanionErrorCode {
     /// `op` may have created the item but did not confirm it, so the vault
     /// needs checking before trying again
     CreateUnconfirmed,
+    /// `op` could not write the values on the companion Mac, or the item
+    /// cannot be written safely; nothing was written
+    WriteFailed,
+    /// `op` may have written some or all of the values but did not confirm
+    /// it, so the items need checking
+    WriteUnconfirmed,
 }
 
 impl CompanionErrorCode {
@@ -194,13 +200,16 @@ impl CompanionErrorCode {
             Self::AlreadyExists => "already_exists",
             Self::CreateFailed => "create_failed",
             Self::CreateUnconfirmed => "create_unconfirmed",
+            Self::WriteFailed => "write_failed",
+            Self::WriteUnconfirmed => "write_unconfirmed",
         }
     }
 }
 
-/// What a companion that predates [`CompanionCreateRequest`] answers to it,
-/// as a [`CompanionErrorCode::NotAllowed`] fault: the request has no
-/// `reference`, so it is "malformed" to that companion
+/// What a companion that predates [`CompanionCreateRequest`] or
+/// [`CompanionWriteRequest`] answers to it, as a
+/// [`CompanionErrorCode::NotAllowed`] fault: the request has no `reference`,
+/// so it is "malformed" to that companion
 pub const MALFORMED_REQUEST: &str = "malformed request";
 
 /// Category of an item created when the request names none
@@ -212,8 +221,8 @@ pub const DEFAULT_FIELD: &str = "credential";
 /// Asks a companion to create one item in 1Password, sent as
 /// `{"create": {...}}`
 ///
-/// There is no request to edit or delete an item, and a companion refuses
-/// to create one whose title is already in the vault
+/// A companion refuses to create one whose title is already in the vault;
+/// [`CompanionWriteRequest`] is the request that changes existing items
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompanionCreateRequest {
     /// The item to create
@@ -298,6 +307,100 @@ pub struct CompanionFault {
     pub code: CompanionErrorCode,
     /// What happened
     pub message: String,
+}
+
+/// Most references one write may set, so its prompt stays readable
+pub const MAX_WRITE_ITEMS: usize = 10;
+
+/// Asks a companion Mac to write values a program on the gateway (or one of
+/// its spokes) hands back to 1Password, such as a rotated OAuth token, sent
+/// as `{"write": {...}}`; answered with [`CompanionWriteResponse`]
+///
+/// Each reference's field is set on its item, overwriting what it holds; a
+/// field the item lacks is added and an item the vault lacks is created.
+/// One Touch ID prompt covers the batch and names every reference. A
+/// companion refuses vaults not in its own `write_vaults` before asking. A
+/// companion from before this answers [`MALFORMED_REQUEST`]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionWriteRequest {
+    /// The batch
+    pub write: WriteBatch,
+}
+
+impl std::fmt::Debug for CompanionWriteRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("CompanionWriteRequest")
+            .field(&self.write)
+            .finish()
+    }
+}
+
+/// The values one program write sets
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteBatch {
+    /// Each reference and the text it is set to, at most
+    /// [`MAX_WRITE_ITEMS`]
+    pub values: Vec<WriteValue>,
+    /// Why the program writes them, in its own words, at most
+    /// [`MAX_REASON_CHARS`]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One `op://vault/item/[section/]field` reference and the text to store
+/// there
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteValue {
+    /// Where the value goes
+    pub reference: String,
+    /// The text to store
+    pub value: String,
+}
+
+impl std::fmt::Debug for WriteValue {
+    // the value stays out of logs
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WriteValue")
+            .field("reference", &self.reference)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a write did to one reference
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WriteOutcome {
+    /// The field existed and now holds the value; 1Password's item history
+    /// keeps what it held before
+    Set,
+    /// The item existed without the field, which was added
+    Added,
+    /// The vault had no such item, which was created with the field
+    Created,
+}
+
+/// One reference a write set; never the value
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenReference {
+    /// The reference as the program gave it
+    pub reference: String,
+    /// What happened to its field
+    pub outcome: WriteOutcome,
+}
+
+/// A companion's answer to a [`CompanionWriteRequest`]: `{"written": [...]}`
+/// or `{"error": {...}}`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompanionWriteResponse {
+    /// Every value is stored, one entry per reference in the order asked
+    Written(Vec<WrittenReference>),
+    /// Nothing was written ([`CompanionErrorCode::NotAllowed`],
+    /// [`CompanionErrorCode::Denied`], [`CompanionErrorCode::WriteFailed`]),
+    /// or it is not known what was ([`CompanionErrorCode::WriteUnconfirmed`])
+    Error(CompanionFault),
 }
 
 /// One value of a program read: the bytes 1Password holds
@@ -547,6 +650,34 @@ mod tests {
             serde_json::from_value::<CompanionResponse>(body).ok(),
             Some(CompanionResponse::Values(values.to_vec()))
         );
+    }
+
+    #[test]
+    fn a_write_request_never_shows_its_values_and_old_companions_cannot_read_it() {
+        let request = CompanionWriteRequest {
+            write: WriteBatch {
+                values: vec![WriteValue {
+                    reference: "op://Private/X/refresh_token".to_owned(),
+                    value: "hunter2-rotated".to_owned(),
+                }],
+                reason: Some("rotate".to_owned()),
+            },
+        };
+        let shown = format!("{request:?}");
+        assert!(shown.contains("op://Private/X/refresh_token"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+
+        let body = serde_json::to_value(&request).unwrap_or_default();
+        assert_eq!(
+            body,
+            serde_json::json!({ "write": {
+                "values": [{ "reference": "op://Private/X/refresh_token", "value": "hunter2-rotated" }],
+                "reason": "rotate",
+            } })
+        );
+        let body = serde_json::to_vec(&body).unwrap_or_default();
+        assert!(serde_json::from_slice::<CompanionRequest>(&body).is_err());
+        assert!(serde_json::from_slice::<CompanionCreateRequest>(&body).is_err());
     }
 
     #[test]
