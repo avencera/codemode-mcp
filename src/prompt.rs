@@ -116,6 +116,32 @@ pub fn program_prompt_text(prompt: &ProgramPrompt<'_>) -> String {
     text
 }
 
+/// Text of the Touch ID prompt approving a program's write of `items`, the
+/// references it sets, from `place`; every reference is shown whole and the
+/// reason quoted, and it says the values replace what the fields hold
+pub fn write_prompt_text(items: &[String], place: &str, reason: Option<&str>) -> String {
+    let shown: Vec<String> = items
+        .iter()
+        .map(|item| one_line(item, usize::MAX))
+        .collect();
+    let noun = if items.len() == 1 { "value" } else { "values" };
+    let mut text = format!(
+        "write {} {noun} from a program on {place} into 1Password, overwriting what is there \
+         and adding what is missing: {}",
+        items.len(),
+        shown.join(", ")
+    );
+    match reason.filter(|reason| !reason.trim().is_empty()) {
+        Some(reason) => {
+            text.push_str(", for ");
+            text.push_str(&quoted(reason.trim(), REASON_CHARS));
+        }
+        None => text.push_str(", no reason given"),
+    }
+
+    text
+}
+
 /// Text of the Touch ID prompt for a program's find at `place`: every query
 /// and the reason quoted, as the program's claims
 pub fn find_prompt_text(queries: &[String], place: &str, reason: Option<&str>) -> String {

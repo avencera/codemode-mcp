@@ -39,6 +39,15 @@ impl Store {
         Ok(())
     }
 
+    /// Every reference some phone holds a copy of
+    pub fn sealed_references(&self) -> Result<Vec<String>, StoreError> {
+        Ok(self.connection().query_map(
+            "SELECT DISTINCT reference FROM phone_seals",
+            (),
+            |row| row.get(0),
+        )?)
+    }
+
     /// The phone's copy of `reference`, when the gateway has read it since
     /// the phone was paired
     pub fn seal(&self, phone: &str, reference: &str) -> Result<Option<Sealed>, StoreError> {

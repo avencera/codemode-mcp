@@ -253,6 +253,113 @@ its reference or describes the item.
 Every request carries `--reason`, shown quoted as the program's claim. A request holds 1 to 20 values. Only the
 user that runs the daemon can make one: the CLI proves it holds the owner token in the daemon's state directory.
 
+### Writing values back
+
+Some credentials change when they are used. X, for example, rotates the OAuth refresh token on every refresh, so a
+program that refreshes with `op run` spends the stored token and must save the new one, or the next refresh fails.
+`codemode-mcp op write` saves it without an agent or a file ever holding it: the program pipes the value to the
+command, which asks you to approve and then writes it into the item.
+
+Writing is off until you list the vaults it may change, on the gateway Mac and on each companion Mac that should
+also be able to write:
+
+```toml
+[secrets]                    # the gateway Mac's own `op`
+write_vaults = ["Private"]
+
+[companion]                  # a companion Mac's own `op`; restart it with `codemode-mcp companion install`
+write_vaults = ["Private"]
+```
+
+Each Mac refuses a vault it does not list before asking anything. Restart the daemon (`codemode-mcp service
+restart`) after changing `[secrets]`. A spoke's own list is ignored: its writes go to the hub, whose lists apply.
+
+From the program, hand over the value on stdin:
+
+```python
+import json
+import subprocess
+
+def save_tokens(access_token: str, refresh_token: str) -> None:
+    # both fields in one approval; the values never appear in arguments
+    subprocess.run(
+        ["codemode-mcp", "op", "write", "--json", "--reason", "rotate X OAuth tokens"],
+        input=json.dumps({
+            "op://Private/XPost API Key/access_token": access_token,
+            "op://Private/XPost API Key/refresh_token": refresh_token,
+        }),
+        text=True,
+        check=True,
+    )
+
+def save_refresh_token(token: str) -> None:
+    subprocess.run(
+        ["codemode-mcp", "op", "write", "op://Private/XPost API Key/refresh_token",
+         "--reason", "rotate X refresh token"],
+        input=token,
+        text=True,
+        check=True,
+    )
+```
+
+With one reference, stdin is its value, minus one trailing newline. With `--json`, stdin is a JSON object of
+references to string values, up to 10 of them. `--reason` is required and every prompt quotes it. Values are text
+of up to 32 KiB each once escaped for JSON (and about 60 KiB together); they are never taken from the arguments or
+the environment. The command prints one line per reference, such as `set op://Private/XPost API Key/refresh_token`,
+and never a value; errors name references only.
+
+What a write does to each `op://vault/item/[section/]field`:
+
+- A field the item has is overwritten and keeps its type (`set`). 1Password keeps the old value in the item's
+  history, so an overwrite can be undone there.
+- A field the item lacks is added as a concealed field, in the named section, which is created when missing
+  (`added`).
+- An item the vault lacks is created as an API credential holding the fields (`created`).
+- Names match without regard to case, or an item's id exactly. Every part must be ASCII letters, digits, spaces,
+  `-`, `_` or `.`, as for `companion create`, so the reference reads back exactly what was written. Without a
+  section, a field in any section matches; when several do, name the section.
+- An item title several items share, an item holding a passkey, every Login and Passkey item, and an item with an
+  attached file (including a Document) are refused, and nothing in the batch is written: every item is checked
+  before any is changed. `op item edit` overwrites a passkey when it edits through a template, and how `op` shows a
+  passkey in an item's JSON could not be confirmed, so Logins are refused whether or not one shows. Whether attached
+  files survive such an edit could not be confirmed either, so those items are refused too. Keep rotated tokens in
+  an API Credential or another non-Login item.
+- A batch that names one item two ways, such as by its title and by its id, or one field name of an item twice,
+  even in different sections such as `Item/token` and `Item/OAuth/token`, is refused. Name a vault by its name, not
+  its id.
+- An archived item is not written, and a title an archived item shares with another is ambiguous; restore or
+  rename it in 1Password first. So is an item id the vault does not list, such as an archived
+  item's: it is not taken as the title of a new item.
+- After a write, the gateway forgets every value it held from a written item, and every field of the same name in
+  that vault, however the item or field was named, so a copy read through an id or another spelling is not handed
+  out again. The next read of those asks again.
+
+Who approves: the gateway Mac while you are at it and its `write_vaults` list every vault in the batch, with its
+own Touch ID prompt, and every companion Mac 5 seconds later (at once while you are away), as for reads. The
+prompt names every reference and the reason, and says the values overwrite what is there; its other button says
+Deny. `--companion NAME` asks only that companion. Phones are never asked, since 1Password on iOS cannot write.
+While you are away from the gateway Mac and no companion is paired, the write fails at once without asking anyone.
+Every write asks; there is no `--keep`.
+
+Once a Mac's Touch ID approves, its write runs to the end even if another Mac answered first, so two Macs can both
+write the batch. Setting the same values again only adds a history entry. That also makes a retry safe: when the
+command says the values may have been written (an answer was lost or `op` timed out), check the item, or run the
+same write again. A batch that failed partway names the references already written and is reported the same way,
+even when another Mac's prompt was denied.
+
+`op` writes to the 1Password account it was last signed in to. If you use several accounts that each have a vault
+with a name in `write_vaults`, keep `op` signed in to the one you mean.
+
+On a spoke, the write goes to the hub only at a Tailscale or loopback address. If the hub's name resolves to
+anything else, such as a LAN address while Tailscale is down, nothing is sent.
+
+After a write, the daemon forgets what it held for those references: values read for servers' config (which the
+next restart would otherwise carry over), values kept for programs with `--keep`, and the copies sealed to your
+phones. The next read asks 1Password again. A server already running keeps the old value until it reconnects. On a
+spoke, `op write` goes to the hub, which asks and writes as above and quotes the reason after the spoke's name, and
+the spoke forgets its own copies too. Other spokes keep theirs, even across an ordinary restart, which carries
+cached values over; run `codemode-mcp service restart --fresh` on them to drop those.
+
 ### Let agents write env files
 
 The `secrets` builtin server lets an agent's script write values into an env file without ever seeing them:
@@ -398,9 +505,10 @@ companion Mac (up to five minutes) and prints the new item's id and its `op://va
 value. Every create asks Touch ID on the companion, naming the vault first, as in `create in Personal: "Zoho MCP infraops"`,
 and no approval is reused. Details:
 
-- A companion only creates. There is no request to edit or delete an item, and a create is refused when the vault
-  already holds an item with that title (compared without regard to case), so an existing secret is never
-  overwritten.
+- `companion create` only creates: it is refused when the vault already holds an item with that title (compared
+  without regard to case), so it never overwrites a secret. Changing an existing item is `op write`'s job (see
+  [Writing values back](#writing-values-back)), which a companion allows only for the vaults in its own `write_vaults`.
+  Nothing deletes an item.
 - The vault, title and field label must be ASCII letters, digits, spaces, `-`, `_` or `.` (no leading `-`, no leading or
   trailing space) and are refused before any prompt otherwise, so the returned `op://` reference is always valid and
   cannot address another item (`?` and `$` mean something to `op`); rename the item in 1Password afterwards if you

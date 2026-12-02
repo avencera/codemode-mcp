@@ -20,6 +20,7 @@ mod server;
 pub mod spoke;
 mod takeover;
 mod trust;
+mod write;
 
 /// The wire types, shared with the phone's core
 pub use companion_wire::{mobile, ticket, wire};
@@ -48,10 +49,12 @@ pub use trust::{Device, DeviceTrust, ListedDevice};
 pub use wire::{
     CompanionCreateRequest, CompanionCreateResponse, CompanionErrorCode, CompanionFault,
     CompanionFindRequest, CompanionFindResponse, CompanionProgramRequest, CompanionRequest,
-    CompanionResponse, CreatedItem, FindQuery, Found, FoundField, FoundItem, MALFORMED_REQUEST,
-    MAX_FIND_QUERIES, NewItem, PairCheck, PairRequest, PairResponse, ProgramBatch, ProgramValue,
-    Registered, Registration,
+    CompanionResponse, CompanionWriteRequest, CompanionWriteResponse, CreatedItem, FindQuery,
+    Found, FoundField, FoundItem, MALFORMED_REQUEST, MAX_FIND_QUERIES, NewItem, PairCheck,
+    PairRequest, PairResponse, ProgramBatch, ProgramValue, Registered, Registration, WriteBatch,
+    WriteOutcome, WriteValue, WrittenReference,
 };
+pub use write::{ProgramWriteError, ProgramWritten, WRITE_DEADLINE, WriteAsk};
 
 use std::time::Duration;
 

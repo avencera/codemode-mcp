@@ -30,9 +30,15 @@ use super::{
     Register, Registration, SPOKE_HEADER, VouchedPhones, WaitAnswer, WaitFor,
 };
 use crate::{
-    admin::{OpFindRequest, OpFindResponse, OpReadRequest, OpReadResponse},
+    admin::{
+        OpFindRequest, OpFindResponse, OpReadRequest, OpReadResponse, OpWriteRequest,
+        OpWriteResponse,
+    },
     approvals::{GateRequest, Remote, RemoteGate, Unreachable, Verdict},
-    companion::{self, FindAsk, ProgramAsk, ProgramFound, ProgramRead, ProgramReadError},
+    companion::{
+        self, FindAsk, ProgramAsk, ProgramFound, ProgramRead, ProgramReadError, ProgramWriteError,
+        ProgramWritten, WriteAsk,
+    },
     config::HubConfig,
     gateway::Gateway,
     notify::BoxFuture,
@@ -68,14 +74,33 @@ const OFFERS_WAIT: Duration = Duration::from_secs(5);
 /// request leaves from this spoke's IPv4 tailnet address: the hub answers a
 /// spoke only from the address it was trusted at, and MagicDNS names have
 /// both kinds
+///
+/// Only tailnet and loopback addresses are kept, the only ones the hub
+/// answers on, so a name that resolves to a LAN host while Tailscale is down
+/// never receives a request, which may carry values to write
 struct PreferIpv4;
+
+/// Whether the hub may be reached at `address`: a Tailscale node, which
+/// Tailscale authenticates, or this machine
+fn is_hub_address(address: std::net::IpAddr) -> bool {
+    // `::ffff:127.0.0.1` is loopback too
+    address.to_canonical().is_loopback() || crate::host::is_tailnet_address(address)
+}
 
 impl reqwest::dns::Resolve for PreferIpv4 {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let found: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|address| is_hub_address(address.ip()))
+                .collect();
+            if found.is_empty() {
+                return Err(format!(
+                    "{host} resolves to no Tailscale or loopback address; is Tailscale up?"
+                )
+                .into());
+            }
             let ipv4: Vec<SocketAddr> = found.iter().copied().filter(SocketAddr::is_ipv4).collect();
             let chosen = if ipv4.is_empty() { found } else { ipv4 };
 
@@ -87,6 +112,18 @@ impl reqwest::dns::Resolve for PreferIpv4 {
 /// Why a request to the hub failed
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HubClientError {
+    /// No connection to the hub was made, so nothing was sent, e.g. its
+    /// name resolves to no tailnet address
+    #[error("could not connect to the hub at {base}: {reason}")]
+    NotSent {
+        /// The hub's address
+        base: String,
+        /// What went wrong
+        reason: String,
+        /// Whether the connection attempt ran out of time, which callers
+        /// that tell timeouts apart still see as one
+        timed_out: bool,
+    },
     /// The hub could not be reached or sent something unreadable
     #[error("could not reach the hub at {base}: {reason}")]
     Unreachable {
@@ -104,6 +141,20 @@ pub enum HubClientError {
     /// The hub refused the request
     #[error("the hub refused: {0}")]
     Refused(String),
+}
+
+impl HubClientError {
+    /// Whether the hub, or the connection to it, ran out of time
+    pub fn timed_out(&self) -> bool {
+        matches!(
+            self,
+            Self::TimedOut(_)
+                | Self::NotSent {
+                    timed_out: true,
+                    ..
+                }
+        )
+    }
 }
 
 /// A spoke's link to its hub
@@ -131,6 +182,8 @@ impl HubClient {
         // the hub answers only on the tailnet, never through a proxy
         let http = reqwest::Client::builder()
             .no_proxy()
+            // a redirect could carry a write's values to another host
+            .redirect(reqwest::redirect::Policy::none())
             .dns_resolver(PreferIpv4)
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -178,7 +231,15 @@ impl HubClient {
     ) -> Result<R, HubClientError> {
         // a timeout keeps its kind, so a script's timeout handling sees it
         let unreachable = |error: reqwest::Error| {
-            if error.is_timeout() {
+            // a connect timeout is checked before other timeouts: no request
+            // left this machine, which a write must report as nothing sent
+            if error.is_connect() {
+                HubClientError::NotSent {
+                    base: self.base.clone(),
+                    reason: error.to_string(),
+                    timed_out: error.is_timeout(),
+                }
+            } else if error.is_timeout() {
                 HubClientError::TimedOut(timeout)
             } else {
                 HubClientError::Unreachable {
@@ -367,6 +428,63 @@ impl HubClient {
             .map_err(|error| ProgramReadError::Failed(error.to_string()))?;
 
         answer.into_program_found()
+    }
+
+    /// A program's write, approved and written on the hub, which forgets
+    /// what it held for the references
+    ///
+    /// The hub's refusals say nothing was written; any other failure once
+    /// the request may have reached it is unconfirmed, since the hub may
+    /// have gone on to write
+    pub async fn write_for_program(
+        &self,
+        ask: &WriteAsk,
+    ) -> Result<ProgramWritten, ProgramWriteError> {
+        // a literal address skips the resolver's check
+        let literal = reqwest::Url::parse(&self.base).ok().and_then(|url| {
+            url.host_str()?
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .ok()
+        });
+        if literal.is_some_and(|address| !is_hub_address(address)) {
+            return Err(ProgramWriteError::Failed(format!(
+                "the hub at {} is not a Tailscale or loopback address, so no values were sent \
+                 to it",
+                self.base
+            )));
+        }
+        let request = OpWriteRequest {
+            values: ask.writes.to_wire(),
+            reason: ask.reason.clone(),
+            companion: ask.companion.clone(),
+        };
+        let answer: OpWriteResponse =
+            self.post("/op/write", &request, PATIENT)
+                .await
+                .map_err(|error| match error {
+                    // a hub from before writes has no such route
+                    HubClientError::Refused(reason) if reason.starts_with("404") => {
+                        ProgramWriteError::Failed(
+                            "the hub does not support writing; update codemode-mcp there"
+                                .to_owned(),
+                        )
+                    }
+                    HubClientError::Untrusted
+                    | HubClientError::Refused(_)
+                    | HubClientError::NotSent { .. } => {
+                        ProgramWriteError::Failed(error.to_string())
+                    }
+                    HubClientError::Unreachable { .. } | HubClientError::TimedOut(_) => {
+                        ProgramWriteError::Unconfirmed(format!(
+                            "{error}; the hub may have written the values, check the items in \
+                         1Password"
+                        ))
+                    }
+                })?;
+
+        answer.into_program_written()
     }
 
     /// The values of `references` for the server `consumer` of this spoke,
@@ -585,7 +703,7 @@ impl Remote for HubClient {
                     reason: error.message,
                 }),
                 Err(error) => Err(Unreachable {
-                    timed_out: matches!(error, HubClientError::TimedOut(_)),
+                    timed_out: error.timed_out(),
                     reason: error.to_string(),
                 }),
             }
