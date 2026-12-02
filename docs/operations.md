@@ -325,7 +325,10 @@ What a write does to each `op://vault/item/[section/]field`:
   files survive such an edit could not be confirmed either, so those items are refused too. Keep rotated tokens in
   an API Credential or another non-Login item.
 - A batch that names one item two ways, such as by its title and by its id, or one field name of an item twice,
-  even in different sections such as `Item/token` and `Item/OAuth/token`, is refused. So is an item id the vault does not list, such as an archived
+  even in different sections such as `Item/token` and `Item/OAuth/token`, is refused. Name a vault by its name, not
+  its id.
+- An archived item is not written, and a title an archived item shares with another is ambiguous; restore or
+  rename it in 1Password first. So is an item id the vault does not list, such as an archived
   item's: it is not taken as the title of a new item.
 - After a write, the gateway forgets every value it held from a written item, and every field of the same name in
   that vault, however the item or field was named, so a copy read through an id or another spelling is not handed
@@ -354,8 +357,8 @@ After a write, the daemon forgets what it held for those references: values read
 next restart would otherwise carry over), values kept for programs with `--keep`, and the copies sealed to your
 phones. The next read asks 1Password again. A server already running keeps the old value until it reconnects. On a
 spoke, `op write` goes to the hub, which asks and writes as above and quotes the reason after the spoke's name, and
-the spoke forgets its own copies too. Other spokes keep theirs until they restart or run
-`codemode-mcp service restart --fresh`.
+the spoke forgets its own copies too. Other spokes keep theirs, even across an ordinary restart, which carries
+cached values over; run `codemode-mcp service restart --fresh` on them to drop those.
 
 ### Let agents write env files
 

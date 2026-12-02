@@ -329,6 +329,18 @@ impl Companion {
                 ),
             );
         }
+        // the gateway refuses a write without a reason, so one arriving
+        // without it is not asked about either
+        if batch
+            .reason
+            .as_deref()
+            .is_none_or(|reason| reason.trim().is_empty())
+        {
+            return fault(
+                CompanionErrorCode::NotAllowed,
+                "a write needs a reason to show in the prompt".to_owned(),
+            );
+        }
         let reason = program::clean_reason(batch.reason.as_deref());
         let references = writes.references();
 

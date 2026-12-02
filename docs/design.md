@@ -371,9 +371,11 @@ credential writes it back this way
   approval is reused; there is no keep window for writes. A spoke's reason is quoted as `<spoke>: <reason>`
 - Write path on the Mac that runs `op` (`OnePassword::write_local`): writes are grouped by vault and item without
   regard to case, and every item is resolved and checked before any is written. `op item list --vault V --format
-  json` (no values) finds the items whose title matches without regard to case, or whose id matches exactly: none
-  means create, several are refused. A name shaped like an id (`secrets::looks_like_id`, 26 lowercase letters and
-  digits) that matches nothing is refused rather than created, since the list leaves archived items out. Two groups
+  json --include-archive` (no values) finds the items whose title matches without regard to case, or whose id
+  matches exactly: none means create, several are refused, archived ones included, and one that the same list
+  without `--include-archive` leaves out is archived and refused. A name shaped like an id
+  (`secrets::looks_like_id`, 26 lowercase letters and digits) that matches nothing is refused rather than created.
+  A vault must be named by its name, never an id, so the allowlist and the batch's checks see each vault one way. Two groups
   that resolve to one item (its title and its id) are refused, since each would edit a copy fetched before the
   other's edit. One is fetched with `op item get ID --vault V --format json`; an item whose JSON names a passkey
   anywhere (a key containing `passkey`, or a `type`, `category` or `purpose` of that kind) is refused, since `op
@@ -404,8 +406,11 @@ credential writes it back this way
   it, leaving a duplicate field or item. Not handled: a slower Mac that finishes after the program has already
   rotated again could put the older value back, and a companion write that finishes after the gateway reported it
   unconfirmed is not followed by another forget. Both need two Macs approving one prompt each, close together.
-  Also not handled: a phone read already waiting on Face ID when a write lands can seal the old value again, and a
-  spoke trusts whichever tailnet node the hub's name resolves to, as it does for every hub request
+  Also not handled: a phone read already waiting on Face ID, a phone pairing's backfill, or a spoke's config
+  prefetch from the hub that is in flight when a write lands can store the old value again; a failure to list or
+  drop the phones' seals is only logged; and a spoke trusts whichever tailnet node the hub's name resolves to, as
+  it does for every hub request. On this Mac the detached write forgets again once it finishes, so a write that
+  outlives its caller's wait still clears what a read cached meanwhile
 - Accounts: `op` runs with no `--account`, so it uses the account it was last signed in to; `write_vaults` names
   vaults, not accounts. With two accounts that each have a vault of a listed name, which one a write changes
   depends on that
@@ -1555,8 +1560,9 @@ calls = [{ tool = "authenticate" }, { tool = "list_environments" }]
   after either machine starts, and a phone that cannot reach the spoke's addresses or relay sees its section
   as unreachable. A phone unpaired on the hub keeps its takeovers on a spoke until the spoke's next report
 - Program writes: how `op item get --format json` shows a passkey was not confirmed (no item with one was read),
-  so the refusal matches any `passkey` key or type in the JSON; if `op` leaves passkeys out of that JSON
-  entirely, a write to such an item would overwrite its passkey (restore it from the item's history). Whether
+  so every `LOGIN` and `PASSKEY` item is refused whatever its JSON shows, and any other item is refused when its
+  JSON names a `passkey` key or type. If `op` left a passkey out of the JSON of an item of another category, a
+  write to it would overwrite that passkey (restore it from the item's history). Whether
   attached files survive a template edit was not confirmed either, so items with files are refused. Two Macs that
   both approve one write at the same moment can each add a field or create an item that did not exist yet
 

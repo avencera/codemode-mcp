@@ -38,7 +38,8 @@ d='{directory}'
 echo "$*" >> "$d/argv.log"
 env >> "$d/env.log"
 case "$1 $2" in
-  'item list') if [ -e "$d/list-$4.json" ]; then cat "$d/list-$4.json"; else printf '[]'; fi ;;
+  'item list') if [ "$5" = '--include-archive' ] && [ -e "$d/archived-$4.json" ]; then cat "$d/archived-$4.json"
+    elif [ -e "$d/list-$4.json" ]; then cat "$d/list-$4.json"; else printf '[]'; fi ;;
   'item get') cat "$d/item-$3.json" ;;
   'item edit') cat > "$d/item-$3.json"; echo "$3" >> "$d/edits.log" ;;
   'item create') cat > "$d/created.json"; printf '{{"id":"newitem1"}}' ;;
@@ -509,8 +510,34 @@ async fn a_batch_naming_one_item_two_ways_or_an_unknown_id_writes_nothing() -> T
     assert_eq!(field(&edited, "refresh_token"), Some(NEW));
     assert_eq!(field(&edited, "access_token"), Some(ACCESS));
 
-    // an id `op item list` does not show, such as an archived item's, is not
-    // taken as the title of a new item
+    // an archived item, which only `--include-archive` lists, is not written,
+    // and a title it shares with an active item is ambiguous
+    let archived = json!([
+        { "id": "xpost1", "title": "XPost API Key" },
+        { "id": "old1", "title": "Old Token" },
+        { "id": "old2", "title": "XPost API Key" },
+    ]);
+    std::fs::write(rig.op.join("archived-Private.json"), archived.to_string())?;
+    let body = rig
+        .write(json!([{ "reference": "op://Private/Old Token/token", "value": CREATED }]))
+        .await?;
+    let message = body["failed"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("\"Old Token\" in Private is archived"),
+        "{body}"
+    );
+    let body = rig
+        .write(json!([{ "reference": REFERENCE, "value": CREATED }]))
+        .await?;
+    let message = body["failed"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("2 items in Private are titled \"XPost API Key\""),
+        "{body}"
+    );
+    std::fs::remove_file(rig.op.join("archived-Private.json"))?;
+    assert_eq!(field(&item(&rig.op, "xpost1")?, "refresh_token"), Some(NEW));
+
+    // an id nothing lists is not taken as the title of a new item
     let body = rig
         .write(json!([{
             "reference": "op://Private/abcdefghijklmnopqrstuvwxyz/token",

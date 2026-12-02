@@ -65,6 +65,14 @@ impl WriteTarget {
                  spaces, `-`, `_` or `.`, with no leading `-` and no leading or trailing space"
             ));
         }
+        // a vault named by its id and by its name would be two vaults to the
+        // allowlist and to the batch's checks
+        if super::looks_like_id(parts[0]) {
+            return Err(format!(
+                "{shown}: name the vault by its name, not its id, so `write_vaults` and the \
+                 batch's checks see one vault one way"
+            ));
+        }
         let (vault, item, section, field) = match parts.as_slice() {
             [vault, item, field] => (vault, item, None, field),
             [vault, item, section, field] => (vault, item, Some(section.to_string()), field),
@@ -275,6 +283,7 @@ impl OnePassword {
         // two spellings of one item, such as its title and its id, would
         // each edit a copy fetched before the other's edit and undo it
         let mut resolved: BTreeSet<String> = BTreeSet::new();
+        let mut archived: BTreeSet<String> = BTreeSet::new();
         let mut plans = Vec::new();
         for group in writes.by_item() {
             let Some(first) = group.first() else {
@@ -283,18 +292,37 @@ impl OnePassword {
             let (vault, title) = (&first.target.vault, &first.target.item);
             let vault_key = vault.to_ascii_lowercase();
             if !listed.contains_key(&vault_key) {
-                let list = self
-                    .run(
-                        "item list",
-                        &["item", "list", "--vault", vault, "--format", "json"],
-                        None,
-                        &values,
-                    )
-                    .await
-                    .map_err(|error| WriteError::Failed(error.to_string()))?;
-                let items: Vec<Value> = serde_json::from_slice(&list).map_err(|_| {
-                    WriteError::Failed("`op item list` did not answer a JSON list".to_owned())
-                })?;
+                // archived items are listed too, so a title an archived item
+                // shares is refused as ambiguous and an archived item's id is
+                // known; which are archived is told by the list without them
+                let mut lists = Vec::with_capacity(2);
+                for archive in [true, false] {
+                    let mut args = vec!["item", "list", "--vault", vault.as_str()];
+                    if archive {
+                        args.push("--include-archive");
+                    }
+                    args.extend(["--format", "json"]);
+                    let list = self
+                        .run("item list", &args, None, &values)
+                        .await
+                        .map_err(|error| WriteError::Failed(error.to_string()))?;
+                    let items: Vec<Value> = serde_json::from_slice(&list).map_err(|_| {
+                        WriteError::Failed("`op item list` did not answer a JSON list".to_owned())
+                    })?;
+                    lists.push(items);
+                }
+                let active: BTreeSet<String> = lists[1]
+                    .iter()
+                    .filter_map(|item| item["id"].as_str().map(str::to_owned))
+                    .collect();
+                let items = lists.swap_remove(0);
+                archived.extend(
+                    items
+                        .iter()
+                        .filter_map(|item| item["id"].as_str())
+                        .filter(|id| !active.contains(*id))
+                        .map(str::to_owned),
+                );
                 listed.insert(vault_key.clone(), items);
             }
             let matches: Vec<&str> = listed
@@ -310,8 +338,7 @@ impl OnePassword {
                 .filter_map(|item| item["id"].as_str())
                 .collect();
             let plan = match matches.as_slice() {
-                // `op item list` leaves archived items out, so an id it
-                // does not list may be one, which a create would not update
+                // an id is never taken as a new item's title
                 [] if super::looks_like_id(title) => {
                     return Err(WriteError::Failed(format!(
                         "no item in {vault} has the id {title}, and an id is not taken as a new \
@@ -324,6 +351,12 @@ impl OnePassword {
                         return Err(named_twice(vault, title));
                     }
                     plan_create(vault, title, &group)?
+                }
+                [id] if archived.contains(*id) => {
+                    return Err(WriteError::Failed(format!(
+                        "\"{title}\" in {vault} is archived; restore it in 1Password to write to \
+                         it. Nothing was written"
+                    )));
                 }
                 [id] => {
                     // ids are unique, so a vault named by its id and by its
@@ -457,8 +490,12 @@ impl OnePassword {
             let _turn = std::sync::Arc::clone(&onepassword.writing)
                 .lock_owned()
                 .await;
+            let written = tokio::time::timeout(deadline, onepassword.write_local(&writes)).await;
+            // the caller may have stopped waiting and forgotten already, so a
+            // read in between may have cached the old value again
+            onepassword.forget_written(&writes.references()).await;
 
-            tokio::time::timeout(deadline, onepassword.write_local(&writes)).await
+            written
         });
 
         match task.await {
@@ -809,6 +846,7 @@ mod tests {
             "op://Private/-X/field",
             "op://Private/X/field?attribute=otp",
             "op://Private/X$Y/field",
+            "op://abcdefghijklmnopqrstuvwxyz/X/field",
             "Private/X/field",
         ] {
             assert!(WriteTarget::parse(refused).is_err(), "{refused}");

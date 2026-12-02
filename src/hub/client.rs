@@ -83,7 +83,8 @@ struct PreferIpv4;
 /// Whether the hub may be reached at `address`: a Tailscale node, which
 /// Tailscale authenticates, or this machine
 fn is_hub_address(address: std::net::IpAddr) -> bool {
-    address.is_loopback() || crate::host::is_tailnet_address(address)
+    // `::ffff:127.0.0.1` is loopback too
+    address.to_canonical().is_loopback() || crate::host::is_tailnet_address(address)
 }
 
 impl reqwest::dns::Resolve for PreferIpv4 {
@@ -111,6 +112,15 @@ impl reqwest::dns::Resolve for PreferIpv4 {
 /// Why a request to the hub failed
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum HubClientError {
+    /// No connection to the hub was made, so nothing was sent, e.g. its
+    /// name resolves to no tailnet address
+    #[error("could not connect to the hub at {base}: {reason}")]
+    NotSent {
+        /// The hub's address
+        base: String,
+        /// What went wrong
+        reason: String,
+    },
     /// The hub could not be reached or sent something unreadable
     #[error("could not reach the hub at {base}: {reason}")]
     Unreachable {
@@ -206,6 +216,11 @@ impl HubClient {
         let unreachable = |error: reqwest::Error| {
             if error.is_timeout() {
                 HubClientError::TimedOut(timeout)
+            } else if error.is_connect() {
+                HubClientError::NotSent {
+                    base: self.base.clone(),
+                    reason: error.to_string(),
+                }
             } else {
                 HubClientError::Unreachable {
                     base: self.base.clone(),
@@ -436,7 +451,9 @@ impl HubClient {
                                 .to_owned(),
                         )
                     }
-                    HubClientError::Untrusted | HubClientError::Refused(_) => {
+                    HubClientError::Untrusted
+                    | HubClientError::Refused(_)
+                    | HubClientError::NotSent { .. } => {
                         ProgramWriteError::Failed(error.to_string())
                     }
                     HubClientError::Unreachable { .. } | HubClientError::TimedOut(_) => {

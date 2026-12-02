@@ -90,7 +90,9 @@ macro_rules! onepassword_rule {
          `keep_minutes`) only when the next few commands send the same values to the same file or \
          command. A program that rotates a credential, such as an OAuth refresh token, writes the \
          new value back with `codemode-mcp op write REFERENCE --reason WHY`, the value on stdin \
-         (`--json` for an object of several), never in its arguments. Prefer all of these to \
+         (`--json` for an object of several), never in its arguments; a write is approved only \
+         with Touch ID on a Mac whose `write_vaults` lists every vault it changes, never on a \
+         phone. Prefer all of these to \
          `op`, which only works while the user is at this Mac. The `onepassword` tools here cover \
          1Password Environments only, not vault items."
     };

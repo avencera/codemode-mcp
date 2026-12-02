@@ -750,8 +750,9 @@ fn check_vault_names(key: &str, vaults: &[String]) -> Result<(), ConfigError> {
     }
 
     Err(ConfigError::Invalid(format!(
-        "{key} entries must be vault names: ASCII letters, digits, spaces, `-`, `_` or `.`, no \
-         leading `-`, no leading or trailing space"
+        "{key} entries must be vault names of 1 to {} characters: ASCII letters, digits, spaces, \
+         `-`, `_` or `.`, no leading `-`, no leading or trailing space",
+        crate::secrets::MAX_ITEM_NAME_CHARS
     )))
 }
 

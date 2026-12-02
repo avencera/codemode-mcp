@@ -51,7 +51,7 @@ const MIN_SECRET_LEN: usize = 6;
 /// Longest line of `op`'s error output forwarded from a failed create
 const MAX_OP_ERROR_CHARS: usize = 200;
 /// Longest vault name, item title, field label or category accepted
-const MAX_ITEM_NAME_CHARS: usize = 80;
+pub const MAX_ITEM_NAME_CHARS: usize = 80;
 
 /// Most bytes a new item's value may take once escaped for JSON, well inside
 /// the companion protocol's body limit with the names around it; escaping
@@ -277,6 +277,51 @@ pub fn written_over(cached: &str, written: &[String]) -> bool {
                 && (same(title, written_title) || field.eq_ignore_ascii_case(written_field))
         },
     )
+}
+
+/// `text` with every place any of `secrets` shows, as is or escaped for
+/// JSON, replaced by [`REDACTED`]
+///
+/// Every form is matched against the original text and the overlapping
+/// matches merged before anything is replaced, so replacing one value can
+/// never break up the match of another and leave part of it showing
+fn redact_all(text: &str, secrets: &[&str]) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for secret in secrets.iter().filter(|secret| !secret.is_empty()) {
+        let escaped = serde_json::to_string(secret).unwrap_or_default();
+        let escaped = escaped.trim_matches('"').to_owned();
+        for form in [*secret, escaped.as_str()] {
+            if form.is_empty() {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(found) = text[from..].find(form) {
+                let start = from + found;
+                spans.push((start, start + form.len()));
+                // overlapping occurrences are found too
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+
+    let mut redacted = String::with_capacity(text.len());
+    let mut shown = 0;
+    for (start, end) in merged {
+        redacted.push_str(&text[shown..start]);
+        redacted.push_str(REDACTED);
+        shown = end;
+    }
+    redacted.push_str(&text[shown..]);
+
+    redacted
 }
 
 /// Whether `name` has the shape of a 1Password id: 26 lowercase ASCII
@@ -1784,21 +1829,8 @@ impl OnePassword {
         }
         if !output.status.success() {
             // a value that spans lines is redacted before the first line is
-            // taken, the longest first so a shorter one inside it cannot
-            // leave the rest showing, and the escaped form first because it
-            // may contain the raw one
-            let mut secrets: Vec<&str> = secrets
-                .iter()
-                .copied()
-                .filter(|secret| !secret.is_empty())
-                .collect();
-            secrets.sort_by_key(|secret| std::cmp::Reverse(secret.len()));
-            let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            for secret in secrets {
-                let escaped = serde_json::to_string(secret).unwrap_or_default();
-                let escaped = escaped.trim_matches('"');
-                stderr = stderr.replace(escaped, REDACTED).replace(secret, REDACTED);
-            }
+            // taken
+            let stderr = redact_all(&String::from_utf8_lossy(&output.stderr), secrets);
             let line = stderr
                 .lines()
                 .find(|line| !line.trim().is_empty())
@@ -2131,6 +2163,24 @@ impl Redactor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlapping_values_are_redacted_whole_in_one_pass() {
+        // `a\nb` escaped for JSON starts with the raw characters of `a\n`
+        let newline = "a\nb";
+        let backslash = "a\\n";
+        let stderr = format!("[ERROR] bad value \"{}\" then {backslash}!", r"a\nb");
+        let redacted = super::redact_all(&stderr, &[backslash, newline]);
+        assert_eq!(
+            redacted,
+            "[ERROR] bad value \"[redacted]\" then [redacted]!"
+        );
+        assert_eq!(
+            super::redact_all("x secret-one y", &["secret-one"]),
+            "x [redacted] y"
+        );
+        assert_eq!(super::redact_all("nothing", &["absent"]), "nothing");
+    }
+
     #[test]
     fn a_write_forgets_every_spelling_of_the_items_it_changed() {
         let written = ["op://Private/XPost API Key/refresh_token".to_owned()];
