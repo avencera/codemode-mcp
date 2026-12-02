@@ -41,7 +41,8 @@ case "$1 $2" in
   'item list') if [ "$5" = '--include-archive' ] && [ -e "$d/archived-$4.json" ]; then cat "$d/archived-$4.json"
     elif [ -e "$d/list-$4.json" ]; then cat "$d/list-$4.json"; else printf '[]'; fi ;;
   'item get') cat "$d/item-$3.json" ;;
-  'item edit') cat > "$d/item-$3.json"; echo "$3" >> "$d/edits.log" ;;
+  'item edit') if [ "$3" = broken1 ]; then echo "[ERROR] the server refused the edit" >&2; exit 1; fi
+    cat > "$d/item-$3.json"; echo "$3" >> "$d/edits.log" ;;
   'item create') cat > "$d/created.json"; printf '{{"id":"newitem1"}}' ;;
   'read --no-newline') echo "$3" >> "$d/reads.log"
     case "$3" in
@@ -62,6 +63,7 @@ esac
             { "id": "pk1", "title": "Passkey Login" },
             { "id": "doc1", "title": "Signing Cert" },
             { "id": "login1", "title": "Plain Login" },
+            { "id": "broken1", "title": "Broken Item" },
         ])
         .to_string(),
     )?;
@@ -92,6 +94,16 @@ esac
             ],
             "id": "pk1",
             "title": "Passkey Login",
+        })
+        .to_string(),
+    )?;
+    std::fs::write(
+        directory.join("item-broken1.json"),
+        json!({
+            "category": "API_CREDENTIAL",
+            "fields": [{ "id": "token", "label": "token", "type": "CONCEALED", "value": "x" }],
+            "id": "broken1",
+            "title": "Broken Item",
         })
         .to_string(),
     )?;
@@ -596,12 +608,48 @@ async fn a_write_through_the_items_id_forgets_a_copy_read_by_its_title() -> Test
     rig.harness.stop().await
 }
 
+/// A batch whose first item `op` edits and whose second it refuses to edit
+fn partial_batch() -> Value {
+    json!([
+        { "reference": REFERENCE, "value": NEW },
+        { "reference": "op://Private/Broken Item/token", "value": ACCESS },
+    ])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_fails_partway_is_unconfirmed_names_what_was_written_and_forgets() -> TestResult
+{
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+    let onepassword = &rig.harness.app.gateway().secrets().onepassword;
+    assert_eq!(onepassword.read_reference(REFERENCE).await?, OLD);
+
+    let body = rig.write(partial_batch()).await?;
+    let message = body["unconfirmed"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&format!("{REFERENCE} was written, then")),
+        "{body}"
+    );
+    assert!(message.contains("the server refused the edit"), "{body}");
+    assert_eq!(field(&item(&rig.op, "xpost1")?, "refresh_token"), Some(NEW));
+    assert_eq!(field(&item(&rig.op, "broken1")?, "token"), Some("x"));
+    assert_unseen(&rig.op, &body.to_string());
+
+    // the value already written is read anew
+    assert_eq!(onepassword.read_reference(REFERENCE).await?, NEW);
+
+    rig.harness.stop().await
+}
+
 /// A gateway whose owner is away and one companion Mac, whose `op` is
 /// [`vault_op`] and whose `write_vaults` are `companion_vaults`
 struct CompanionRig {
     harness: Harness,
     companion: CompanionHandle,
     companion_mac: Arc<FakeMac>,
+    /// The gateway Mac, whose owner is away until a test says otherwise
+    gateway_mac: Arc<FakeMac>,
     /// The companion's `op` directory
     companion_op: PathBuf,
     /// The gateway's `op` directory
@@ -644,7 +692,7 @@ impl CompanionRig {
             .find(|address| address.is_ipv4())
             .ok_or("the companion bound no IPv4 socket")?;
 
-        let Some((harness, gateway_op)) =
+        let Some((harness, gateway_op, gateway_mac)) =
             gateway_with(&gateway_key, &companion.id().to_string(), address).await?
         else {
             companion.shutdown().await;
@@ -656,6 +704,7 @@ impl CompanionRig {
             harness,
             companion,
             companion_mac,
+            gateway_mac,
             companion_op,
             gateway_op,
         }))
@@ -674,7 +723,7 @@ async fn gateway_with(
     key: &std::path::Path,
     id: &str,
     address: std::net::SocketAddr,
-) -> Result<Option<(Harness, PathBuf)>, Box<dyn Error>> {
+) -> Result<Option<(Harness, PathBuf, Arc<FakeMac>)>, Box<dyn Error>> {
     let (program, op) = vault_op()?;
     let mac = Arc::new(FakeMac::default());
     mac.set_present(false);
@@ -691,12 +740,12 @@ async fn gateway_with(
     );
     let harness = Harness::with(Setup {
         extra: &extra,
-        mac: Some(mac),
+        mac: Some(Arc::clone(&mac)),
         ..Setup::default()
     })
     .await?;
 
-    Ok(harness.map(|harness| (harness, op)))
+    Ok(harness.map(|harness| (harness, op, mac)))
 }
 
 async fn write_as_owner(harness: &Harness, values: Value) -> Result<Value, Box<dyn Error>> {
@@ -743,6 +792,33 @@ async fn a_companion_writes_while_the_owner_is_away_from_this_mac() -> TestResul
     assert_unseen(&rig.companion_op, &body.to_string());
     // the gateway's own `op` never ran
     assert_eq!(op_file(&rig.gateway_op, "argv.log"), "");
+
+    rig.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_companions_partial_write_outranks_a_deny_on_this_mac() -> TestResult {
+    let Some(rig) = CompanionRig::start(&["Private"]).await? else {
+        return Ok(());
+    };
+    // the owner turns this Mac's prompt down, then the companion approves
+    rig.gateway_mac.set_present(true);
+    rig.gateway_mac.set_answer(Some(TouchId::Review));
+
+    let body = write_as_owner(&rig.harness, partial_batch()).await?;
+    let message = body["unconfirmed"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&format!("{REFERENCE} was written, then")),
+        "{body}"
+    );
+    assert!(body.get("denied").is_none(), "{body}");
+    assert_eq!(rig.gateway_mac.shown().len(), 1);
+    assert_eq!(rig.companion_mac.shown().len(), 1);
+    assert_eq!(
+        field(&item(&rig.companion_op, "xpost1")?, "refresh_token"),
+        Some(NEW)
+    );
+    assert_eq!(op_file(&rig.gateway_op, "edits.log"), "");
 
     rig.stop().await
 }
@@ -812,7 +888,7 @@ async fn a_companion_from_before_writes_is_reported_as_needing_an_update() -> Te
     let (endpoint, address) = old_companion().await?;
     let directory = temp_state_dir();
     std::fs::create_dir_all(&directory)?;
-    let Some((harness, gateway_op)) = gateway_with(
+    let Some((harness, gateway_op, _)) = gateway_with(
         &directory.join("gateway.key"),
         &endpoint.id().to_string(),
         address,
