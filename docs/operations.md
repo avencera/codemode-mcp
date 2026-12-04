@@ -561,17 +561,23 @@ token_file = "~/.config/codemode-mcp/relay-token"
 ```
 
 Restart the daemon and each `companion serve` agent; the token is read when they start. The relay is added beside
-n0's relays, which keep QUIC address discovery, DNS lookup and the fallback, and the private relay is used without
-QUIC address discovery. Without `[relay]`, or with `discovery = false`, nothing changes. The token is never logged,
-printed in errors or put in invites.
+n0's relays, which keep DNS lookup and the fallback, and the private relay is used without QUIC address discovery
+(QAD), which it does not serve. Without `[relay]`, or with `discovery = false`, nothing changes. The token is never
+logged, printed in errors or put in invites.
 
-- A companion may make the private relay its home, since only its gateway dials it. A peer without the token is
-  refused by the relay and cannot reach a companion homed there, so give every gateway of that companion the
-  token too.
-- A gateway only dials through the private relay and keeps its home on n0's relays, because phones and Macs
-  joining with an invite dial it, and they do not hold the token. To keep the private relay from winning on
-  latency, the gateway times relays over QUIC only, so on a network that blocks QUIC it gets no home relay
-  (dialing out still works).
+iroh keeps one home relay per endpoint, picked by latency. A relay without QAD is timed only over HTTPS, which
+iroh does every five minutes, while the checks in between time QAD relays alone and move the home to one of
+them. So how a Mac uses the private relay depends on who dials it:
+
+- A companion makes the private relay its home, since only its gateway dials it. It turns QAD off for n0's
+  relays too, so the home stays put between the five-minute checks. The cost: the companion no longer learns its
+  public address and port from relays, so a direct connection to a gateway on another network leans on its local
+  and tailnet addresses and on the addresses the gateway observes once connected, and may stay relayed longer
+  than with QAD. A peer without the token is refused by the relay and cannot reach a companion homed there, so
+  give every gateway of that companion the token too.
+- A gateway only dials through the private relay and keeps its home on n0's relays, which keep QAD, because
+  phones and Macs joining with an invite dial it, and they do not hold the token. It skips HTTPS timing, so the
+  private relay never wins, and on a network that blocks QUIC it gets no home relay (dialing out still works).
 - Spokes' takeover endpoints, `companion join` and the iPhone app use n0's relays only.
 - When the private relay refuses the token of a companion homed there (a 401 or 403 on its relay path, or a
   denial inside the relay handshake), the companion drops it, logs a warning naming `relay.token_file` and moves its home to n0's relays until it

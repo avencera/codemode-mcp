@@ -8,7 +8,7 @@ use std::{
 };
 
 use codemode_mcp::{
-    companion::{PrivateRelay, Reach, RelayTokenError, Relays},
+    companion::{PrivateRelay, Reach, RelayTokenError, RelayUse, Relays, Role},
     config::Config,
 };
 
@@ -60,26 +60,33 @@ fn a_token_file_adds_the_private_relay_beside_n0s_production_relays() -> Result<
         return Err(format!("expected the private relay, got {relays:?}").into());
     };
     assert_eq!(relay.url().as_str(), "https://relay.example.com/");
-    let map = relay.relay_map();
     let n0 = iroh::defaults::prod::default_relay_map();
-    assert_eq!(map.len(), n0.len() + 1);
-
-    let private = map
-        .get(relay.url())
-        .ok_or("the private relay is not in the map")?;
-    assert_eq!(private.auth_token.as_deref(), Some(TOKEN));
-    // the relay serves no QUIC address discovery, so none is tried there
-    assert_eq!(private.quic, None);
-    for url in n0.urls::<Vec<_>>() {
-        let entry = map.get(&url).ok_or(format!("{url} is not in the map"))?;
-        assert_eq!(
-            Some(&entry),
-            n0.get(&url).as_ref(),
-            "{url} differs from n0's"
-        );
-        assert_eq!(entry.auth_token, None, "{url} was given the token");
-        assert!(entry.quic.is_some(), "{url} lost QUIC address discovery");
+    for use_ in [RelayUse::Home, RelayUse::DialOnly] {
+        let map = relay.relay_map(use_);
+        assert_eq!(map.len(), n0.len() + 1, "{use_:?}");
+        let private = map
+            .get(relay.url())
+            .ok_or("the private relay is not in the map")?;
+        assert_eq!(private.auth_token.as_deref(), Some(TOKEN), "{use_:?}");
+        // the relay serves no QUIC address discovery, so none is tried there
+        assert_eq!(private.quic, None, "{use_:?}");
+        for url in n0.urls::<Vec<_>>() {
+            let entry = map.get(&url).ok_or(format!("{url} is not in the map"))?;
+            assert_eq!(entry.auth_token, None, "{url} was given the token");
+            match use_ {
+                // no relay is timed between full reports, so the home stays
+                RelayUse::Home => assert_eq!(entry.quic, None, "{url} kept QAD"),
+                // n0's exactly as `presets::N0` has them
+                RelayUse::DialOnly => {
+                    assert_eq!(Some(&entry), n0.get(&url).as_ref(), "{url} differs");
+                    assert!(entry.quic.is_some(), "{url} lost QAD");
+                }
+            }
+        }
     }
+    // only the endpoint no tokenless peer dials homes there
+    assert_eq!(RelayUse::of(Role::Companion), RelayUse::Home);
+    assert_eq!(RelayUse::of(Role::Gateway), RelayUse::DialOnly);
 
     // discovery off means known addresses only, private relay or not
     assert_eq!(Reach::new(false, relays.clone()), Reach::Direct);

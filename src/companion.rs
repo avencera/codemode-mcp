@@ -39,7 +39,7 @@ pub use program::{
     ProgramAsk, ProgramRead, ProgramReadError, ProgramTarget, ProgramValues, SignInAsk,
     checked_query,
 };
-pub use relay::{Admission, PrivateRelay, Reach, RelayToken, RelayTokenError, Relays};
+pub use relay::{Admission, PrivateRelay, Reach, RelayToken, RelayTokenError, RelayUse, Relays};
 pub use server::{CompanionHandle, ServeError, serve};
 pub use takeover::{
     BrowserMachines, HandoffOffer, SessionList, TakeoverHost, TakeoverOpen, TakeoverPhone,

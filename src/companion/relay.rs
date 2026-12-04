@@ -111,14 +111,23 @@ impl PrivateRelay {
     }
 
     /// n0's production relays and this one, with its token and without QUIC
-    /// address discovery, which it does not serve; n0's keep that discovery
-    /// and the fallback when this one is down
+    /// address discovery, which it does not serve; n0's stay the fallback
+    /// when this one is down, and keep QUIC address discovery only where
+    /// `use_` says
     ///
     /// iroh's `RelayConfig` prints its token in `Debug`, and so does an
     /// `Endpoint` built from this map: never format either, nor derive
     /// `Debug` on a type that holds one
-    pub fn relay_map(&self) -> RelayMap {
-        let map = iroh::defaults::prod::default_relay_map();
+    pub fn relay_map(&self, use_: RelayUse) -> RelayMap {
+        let n0 = iroh::defaults::prod::default_relay_map();
+        let map = match use_ {
+            RelayUse::DialOnly => n0,
+            RelayUse::Home => n0
+                .urls::<Vec<_>>()
+                .into_iter()
+                .map(|url| RelayConfig::new(url, None))
+                .collect(),
+        };
         let private =
             RelayConfig::new(self.url.clone(), None).with_auth_token(self.token.0.clone());
         map.insert(self.url.clone(), Arc::new(private));
@@ -209,6 +218,48 @@ impl Relays {
     }
 }
 
+/// How an endpoint that holds the token uses the private relay, decided by
+/// who dials it
+///
+/// iroh keeps one home relay per endpoint, picked by latency. HTTPS probes,
+/// the only way to time a relay without QUIC address discovery (QAD), run in
+/// full net reports alone, every five minutes; the reports between them time
+/// QAD relays only and move the home to one of those. So an endpoint homes on
+/// the private relay only when no relay in its map has QAD
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayUse {
+    /// May make the private relay its home, for an endpoint only token
+    /// holders dial: QAD is off for every relay, so between full reports no
+    /// relay is timed and the home stays. The endpoint no longer learns its
+    /// public address from relays, so holepunching leans on its local and
+    /// tailnet addresses and the addresses peers observe on a connection
+    Home,
+    /// Dials through the private relay but never homes there, for an
+    /// endpoint that peers without the token dial: n0's relays keep QAD and
+    /// HTTPS probes are off, so the private relay is never timed. On a
+    /// network that blocks QUIC no relay is timed and there is no home
+    DialOnly,
+}
+
+impl RelayUse {
+    /// A companion is dialed only by its gateway, which holds the token; a
+    /// gateway is also dialed by phones and joining Macs, which do not
+    pub fn of(role: Role) -> Self {
+        match role {
+            Role::Companion => Self::Home,
+            Role::Gateway => Self::DialOnly,
+        }
+    }
+
+    /// The net report settings that keep the home where this use wants it
+    fn net_report(self) -> NetReportConfig {
+        let mut report = NetReportConfig::default();
+        report.https_probes = self == Self::Home;
+
+        report
+    }
+}
+
 /// How an endpoint finds its peers and is found by them
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reach {
@@ -234,19 +285,10 @@ impl Reach {
             Self::Direct => Endpoint::builder(presets::Minimal),
             Self::Discovery(Relays::N0) => Endpoint::builder(presets::N0),
             Self::Discovery(Relays::Private(relay)) => {
-                let builder =
-                    Endpoint::builder(presets::N0).relay_mode(RelayMode::Custom(relay.relay_map()));
-                match role {
-                    Role::Companion => builder,
-                    // without HTTPS probes the private relay, which serves no
-                    // QUIC address discovery, never gets a latency and so is
-                    // never chosen as home; n0's are timed over QUIC
-                    Role::Gateway => {
-                        let mut report = NetReportConfig::default();
-                        report.https_probes = false;
-                        builder.net_report_config(report)
-                    }
-                }
+                let use_ = RelayUse::of(role);
+                Endpoint::builder(presets::N0)
+                    .relay_mode(RelayMode::Custom(relay.relay_map(use_)))
+                    .net_report_config(use_.net_report())
             }
         }
     }
@@ -255,7 +297,9 @@ impl Reach {
     /// can be homed there, and drops the relay so the endpoint moves home to
     /// one of n0's; it stays dropped until the next start
     pub(super) fn guard(&self, role: Role, endpoint: &Endpoint) {
-        if let (Self::Discovery(Relays::Private(relay)), Role::Companion) = (self, role) {
+        if let (Self::Discovery(Relays::Private(relay)), RelayUse::Home) =
+            (self, RelayUse::of(role))
+        {
             tokio::spawn(drop_when_refused(endpoint.clone(), Arc::clone(relay)));
         }
     }

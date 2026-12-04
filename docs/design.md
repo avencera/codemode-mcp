@@ -851,11 +851,17 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   `Debug` is redacted and which has no `Display` or `Serialize`). A token file that is missing, unreadable,
   malformed or open to other users is logged and gives `N0`. `Reach` is `Direct` (discovery off, no relay) or
   `Discovery(Relays)`; with `Private` the relay map is n0's production relays plus the private one with
-  `quic: None` and the token. iroh 1.5 keeps one home relay per endpoint, chosen by latency, and a peer can use
-  a token only for relays in its own map, so the private relay is a home only where every dialer holds the
-  token: the companion endpoint (dialed only by its gateway). The gateway endpoint is dialed by phones and
-  joining Macs, so it turns off HTTPS latency probes (`NetReportConfig::https_probes`), which leaves the
-  QUIC-less private relay without a latency and never home, while it can still dial companions homed there.
+  `quic: None` and the token, shaped by `RelayUse`, which the role decides (`RelayUse::of`). iroh 1.5 keeps one
+  home relay per endpoint, chosen by latency, and a peer can use a token only for relays in its own map, so the
+  private relay is a home only where every dialer holds the token: the companion endpoint (dialed only by its
+  gateway), `RelayUse::Home`. HTTPS probes, the only way to time a QAD-less relay, run in full net reports
+  alone (every 5 minutes, `ProbePlan::with_last_report` plans none), and an incremental report picks the home
+  among the relays it timed, so `Home` turns QAD off for n0's entries too: incremental reports then time no
+  relay and the current home stays (`socket.rs` keeps `my_relay` when a report has no preferred relay). The
+  gateway endpoint is dialed by phones and joining Macs, so it is `RelayUse::DialOnly`: n0's entries keep QAD
+  and HTTPS probes are off (`NetReportConfig::https_probes`), which leaves the private relay without a latency
+  and never home, while it can still dial companions homed there. The two are never combined: with both, no
+  relay would ever be timed and there would be no home.
   Spoke takeover endpoints and `join` always use `N0`; the phone has no way to receive a token, so it stays on
   n0. iroh reports a relay's refusal as `auth_denied_reason` only when it comes inside the relay handshake; a
   relay that answers 401 before the WebSocket upgrade can stay home and be retried for as long as later net
