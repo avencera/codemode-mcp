@@ -7,8 +7,8 @@ use std::{net::SocketAddr, time::Duration};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
 
 use super::{
-    ASK_TIMEOUT, Hangup, InviteTicket, PAIR_ALPN, PairCheck, PairRequest, PairResponse, Registered,
-    Registration, Role, ask, bind_endpoint,
+    ASK_TIMEOUT, Hangup, InviteTicket, PAIR_ALPN, PairCheck, PairRequest, PairResponse, Reach,
+    Registered, Registration, Relays, Role, ask, bind_endpoint,
 };
 
 /// How long to look for the gateway
@@ -97,7 +97,10 @@ impl Joined {
 pub async fn join(joining: Joining<'_>) -> Result<Joined, JoinError> {
     let ticket = joining.ticket;
     let discovery = ticket.addrs.is_empty();
-    let endpoint = bind_endpoint(Role::Gateway, SecretKey::generate(), discovery, None)
+    // a gateway's home is always on n0's relays, so a joining Mac needs no
+    // private relay token to reach it
+    let reach = Reach::new(discovery, Relays::N0);
+    let endpoint = bind_endpoint(Role::Gateway, SecretKey::generate(), &reach, None)
         .await
         .map_err(JoinError::Unreachable)?;
     let addrs = if discovery || !joining.addrs.is_empty() {

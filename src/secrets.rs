@@ -29,6 +29,7 @@ use self::approved::{Approved, Consumer};
 use crate::{
     companion::{
         Companions, CreatedItem, DeviceTrust, FindBatches, NewItem, ProgramFound, ProgramValue,
+        Relays,
     },
     config::{Config, SecretsConfig},
     hub::client::HubClient,
@@ -76,7 +77,8 @@ pub struct Secrets {
 }
 
 impl Secrets {
-    /// Readers for `config`, loaded from `config_path`; `presence` tells
+    /// Readers for `config`, loaded from `config_path`, whose companions are
+    /// reached through `relays` with discovery; `presence` tells
     /// whether the owner is at this Mac, which decides whether a read also
     /// runs the local `op`
     ///
@@ -86,6 +88,7 @@ impl Secrets {
     /// `store`; without one no phone is asked
     pub fn new(
         config: &SecretsConfig,
+        relays: Relays,
         config_path: Option<PathBuf>,
         presence: Option<OnMac>,
         store: Option<Store>,
@@ -94,6 +97,7 @@ impl Secrets {
     ) -> Self {
         let companions = Arc::new(Companions::new(
             config,
+            relays,
             config_path,
             store,
             trust,

@@ -10,8 +10,8 @@ use super::{
     CompanionFault, CompanionFindRequest, CompanionFindResponse, CompanionProgramRequest,
     CompanionRequest, CompanionResponse, CompanionWriteRequest, CompanionWriteResponse, FindQuery,
     Found, HANDSHAKE_TIMEOUT, Hangup, IdentityError, MALFORMED_REQUEST, MAX_BODY_BYTES,
-    MAX_FIND_QUERIES, NewItem, ProgramBatch, ProgramValue, Role, WRITE_DEADLINE, WriteBatch,
-    bind_endpoint, load_or_create, program, write::listed_vaults,
+    MAX_FIND_QUERIES, NewItem, ProgramBatch, ProgramValue, Reach, Relays, Role, WRITE_DEADLINE,
+    WriteBatch, bind_endpoint, load_or_create, program, write::listed_vaults,
 };
 use crate::{
     config::CompanionConfig,
@@ -75,18 +75,25 @@ impl CompanionHandle {
 /// `op` is signed out, 1Password then asks too: its prompt names no item and
 /// one approval lets `op` read anything for about ten minutes, so it never
 /// stands in for this one. `mac` is `None` where there is no Touch ID, and
-/// every request is then denied
+/// every request is then denied. With discovery the endpoint uses `relays`
+/// and may make a private one its home, since only the gateway dials it
 pub async fn serve(
     config: CompanionConfig,
+    relays: Relays,
     mac: Option<Arc<dyn Mac>>,
 ) -> Result<CompanionHandle, ServeError> {
     let file = config.identity_file.clone();
     let key = tokio::task::spawn_blocking(move || load_or_create(Role::Companion, file.as_deref()))
         .await
         .map_err(|error| IdentityError::Keychain(error.to_string()))??;
-    let endpoint = bind_endpoint(Role::Companion, key, config.discovery, config.listen)
-        .await
-        .map_err(ServeError::Bind)?;
+    let endpoint = bind_endpoint(
+        Role::Companion,
+        key,
+        &Reach::new(config.discovery, relays),
+        config.listen,
+    )
+    .await
+    .map_err(ServeError::Bind)?;
 
     let companion = Arc::new(Companion {
         onepassword: OnePassword::new(config.op.clone()),

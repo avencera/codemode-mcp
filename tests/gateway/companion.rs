@@ -134,6 +134,7 @@ impl Rig {
         };
         let companion = companion::serve(
             companion_config,
+            companion::Relays::N0,
             Some(Arc::clone(&companion_mac) as Arc<dyn Mac>),
         )
         .await?;
@@ -1377,7 +1378,12 @@ async fn an_invite_lists_a_companion_once_and_checks_it_with_touch_id() -> TestR
     let config = Config::parse(&text, std::path::Path::new("companion.toml"))?
         .companion
         .ok_or("the companion section is missing")?;
-    let agent = companion::serve(config, Some(Arc::clone(&companion_mac) as Arc<dyn Mac>)).await?;
+    let agent = companion::serve(
+        config,
+        companion::Relays::N0,
+        Some(Arc::clone(&companion_mac) as Arc<dyn Mac>),
+    )
+    .await?;
     let agent_addr = agent
         .bound_addrs()
         .into_iter()

@@ -640,6 +640,7 @@ impl Rig {
             let config = Config::parse(&text, Path::new("companion.toml"))?;
             let handle = companion::serve(
                 config.companion.ok_or("the companion section is missing")?,
+                codemode_mcp::companion::Relays::N0,
                 Some(Arc::clone(&mac) as Arc<dyn codemode_mcp::mac::Mac>),
             )
             .await?;

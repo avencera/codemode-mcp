@@ -683,6 +683,7 @@ impl CompanionRig {
         let companion_config = config.companion.ok_or("the companion section is missing")?;
         let companion = companion::serve(
             companion_config,
+            companion::Relays::N0,
             Some(Arc::clone(&companion_mac) as Arc<dyn Mac>),
         )
         .await?;

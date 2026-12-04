@@ -548,6 +548,40 @@ How reads work with a companion configured:
   `listen = "0.0.0.0:7678"`, and lists that Mac's IPv4 addresses in its `[[secrets.companions]]` entry, so
   the two Macs must reach each other directly over IPv4, for example over the tailnet.
 
+### Use a private relay
+
+With discovery on, a gateway and its companions can also use a relay of your own that admits only endpoints
+presenting its bearer token, such as an iroh relay behind `Authorization: Bearer`. Put the token alone in a file
+only you can read (mode 0600), and name it on the gateway Mac and on every one of its companion Macs:
+
+```toml
+[relay]
+url = "https://relay.example.com"
+token_file = "~/.config/codemode-mcp/relay-token"
+```
+
+Restart the daemon and each `companion serve` agent; the token is read when they start. The relay is added beside
+n0's relays, which keep QUIC address discovery, DNS lookup and the fallback, and the private relay is used without
+QUIC address discovery. Without `[relay]`, or with `discovery = false`, nothing changes. The token is never logged,
+printed in errors or put in invites.
+
+- A companion may make the private relay its home, since only its gateway dials it. A peer without the token is
+  refused by the relay and cannot reach a companion homed there, so give every gateway of that companion the
+  token too.
+- A gateway only dials through the private relay and keeps its home on n0's relays, because phones and Macs
+  joining with an invite dial it, and they do not hold the token. To keep the private relay from winning on
+  latency, the gateway times relays over QUIC only, so on a network that blocks QUIC it gets no home relay
+  (dialing out still works).
+- Spokes' takeover endpoints, `companion join` and the iPhone app use n0's relays only.
+- When the private relay refuses the token of a companion homed there (a 401 or 403 on its relay path), the
+  companion drops it, logs a warning naming `relay.token_file` and moves its home to n0's relays until it
+  restarts. A missing, unreadable, malformed or group-readable token file is logged at startup and leaves n0's
+  relays only, so a bad token never takes a Mac offline.
+
+To rotate the token, add the new one to the relay's admitted list, replace the token file on every Mac with
+the new token (keeping mode 0600), restart the daemon and companion agents, and only then remove the old token
+from the relay. A Mac still on the old token after that falls back to n0's relays as above.
+
 ## Approve from an iPhone
 
 The Companion app answers `{{ op://… }}` reads from an iPhone. The phone does not read 1Password itself: each

@@ -840,12 +840,28 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
 - Upstream connections and OAuth logins share one `Secrets` (the reader, its cache and the one `Companions`
   endpoint), so an OAuth `client_secret` reaches companions too, and `companion invite` lists its references
   with those in `headers` and `env`
-- Transport: iroh 1.3 (`tls-aws-lc-rs`, no portmapper), ALPN `codemode-mcp/companion/1`, one bidirectional
+- Transport: iroh 1.5 (`tls-aws-lc-rs`, no portmapper), ALPN `codemode-mcp/companion/1`, one bidirectional
   stream per request carrying typed JSON (`{"reference"}` → `{"value"}` or `{"error": {code, message}}`, codes
   `not_allowed`, `denied`, `read_failed`; creates and writes add their own), bodies capped at 64 KiB both ways (a larger value is refused as
   `read_failed`). Only the companion advertises the ALPN; the gateway dials it, and accepts only pairing, only
   while an invite is open. `discovery = true` uses n0's relays and DNS, publishing each endpoint's addresses
   there; `false` dials only configured `addrs`
+- Private relay (`src/companion/relay.rs`): `[relay]` (`url`, `token_file`) is parsed at startup into `Relays`,
+  `N0` (exactly `presets::N0`) or `Private` (a `PrivateRelay` that always carries its `RelayToken`, whose
+  `Debug` is redacted and which has no `Display` or `Serialize`). A token file that is missing, unreadable,
+  malformed or open to other users is logged and gives `N0`. `Reach` is `Direct` (discovery off, no relay) or
+  `Discovery(Relays)`; with `Private` the relay map is n0's production relays plus the private one with
+  `quic: None` and the token. iroh 1.5 keeps one home relay per endpoint, chosen by latency, and a peer can use
+  a token only for relays in its own map, so the private relay is a home only where every dialer holds the
+  token: the companion endpoint (dialed only by its gateway). The gateway endpoint is dialed by phones and
+  joining Macs, so it turns off HTTPS latency probes (`NetReportConfig::https_probes`), which leaves the
+  QUIC-less private relay without a latency and never home, while it can still dial companions homed there.
+  Spoke takeover endpoints and `join` always use `N0`; the phone has no way to receive a token, so it stays on
+  n0. iroh reports a relay's refusal as `auth_denied_reason` only when it comes inside the relay handshake; a
+  relay that answers 401 before the WebSocket upgrade is retried forever as home. So a companion endpoint
+  homed on the private relay watches `home_relay_status`, and when the relay is failing it asks `GET /relay`
+  with the token (at most once a minute): 401 or 403 drops the relay from the endpoint's map
+  (`Endpoint::remove_relay`), which reruns the net report and moves its home to n0's
 - Pairing (`src/companion/invite.rs`, `join.rs`): `companion invite` asks the daemon to open an invite (the
   invite routes also need the owner token, `admin.token`, mode 0600 in the state directory, since the loopback
   check admits every account on the Mac. The token never crosses the socket: `/admin/owner/challenge` answers a
