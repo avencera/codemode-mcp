@@ -138,7 +138,10 @@ impl PrivateRelay {
             Ok(url) => url,
             Err(error) => return Admission::Unknown(error.to_string()),
         };
+        // like iroh's own relay connection, never through a proxy the
+        // environment names, which would see the token
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(ADMISSION_TIMEOUT)
             .build();
@@ -167,6 +170,9 @@ pub enum Admission {
     Admitted,
     /// It refused the token with this HTTP status
     Refused(u16),
+    /// It denied this Mac inside the relay handshake, which may be the token
+    /// or its access policy, with this reason
+    Denied(String),
     /// It could not be asked, for this reason
     Unknown(String),
 }
@@ -270,13 +276,11 @@ async fn drop_when_refused(endpoint: Endpoint, relay: Arc<PrivateRelay>) -> Opti
         // reported as such; one that refuses before the upgrade is asked
         let denied = home
             .iter()
-            .any(|status| status.auth_denied_reason().is_some());
+            .find_map(|status| status.auth_denied_reason().map(ToOwned::to_owned));
         let failing = home.iter().any(|status| status.last_error().is_some());
         let due = asked.is_none_or(|at| at.elapsed() >= ADMISSION_RECHECK);
-        let admission = if denied {
-            Some(Admission::Refused(
-                reqwest::StatusCode::UNAUTHORIZED.as_u16(),
-            ))
+        let admission = if let Some(reason) = denied {
+            Some(Admission::Denied(reason))
         } else if failing && due {
             asked = Some(Instant::now());
             Some(relay.admission().await)
@@ -294,6 +298,17 @@ async fn drop_when_refused(endpoint: Endpoint, relay: Arc<PrivateRelay>) -> Opti
                 );
 
                 return Some(Admission::Refused(status));
+            }
+            Some(Admission::Denied(reason)) => {
+                endpoint.remove_relay(relay.url()).await;
+                tracing::warn!(
+                    relay = %relay.url(),
+                    %reason,
+                    "the private relay denied this Mac in its handshake; using n0's relays until \
+                     restart"
+                );
+
+                return Some(Admission::Denied(reason));
             }
             Some(Admission::Unknown(reason)) => {
                 tracing::debug!(relay = %relay.url(), %reason, "cannot ask the private relay");

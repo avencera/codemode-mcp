@@ -574,7 +574,7 @@ printed in errors or put in invites.
   (dialing out still works).
 - Spokes' takeover endpoints, `companion join` and the iPhone app use n0's relays only.
 - When the private relay refuses the token of a companion homed there (a 401 or 403 on its relay path, or a
-  refusal inside the relay handshake), the companion drops it, logs a warning naming `relay.token_file` and moves its home to n0's relays until it
+  denial inside the relay handshake), the companion drops it, logs a warning naming `relay.token_file` and moves its home to n0's relays until it
   restarts. A missing, unreadable, malformed or group-readable token file is logged at startup and leaves n0's
   relays only, so a bad token never takes a Mac offline.
 
