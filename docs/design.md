@@ -858,10 +858,13 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   QUIC-less private relay without a latency and never home, while it can still dial companions homed there.
   Spoke takeover endpoints and `join` always use `N0`; the phone has no way to receive a token, so it stays on
   n0. iroh reports a relay's refusal as `auth_denied_reason` only when it comes inside the relay handshake; a
-  relay that answers 401 before the WebSocket upgrade is retried forever as home. So a companion endpoint
-  homed on the private relay watches `home_relay_status`, and when the relay is failing it asks `GET /relay`
-  with the token (at most once a minute): 401 or 403 drops the relay from the endpoint's map
-  (`Endpoint::remove_relay`), which reruns the net report and moves its home to n0's
+  relay that answers 401 before the WebSocket upgrade is retried forever as home (checked with stock iroh 1.5:
+  a loopback relay answering 401 beside n0's production relays stays home and `online()` never resolves). So
+  a companion endpoint homed on the private relay watches `home_relay_status`: an `auth_denied_reason` drops
+  the relay at once, and any other failure makes it ask `GET /relay` with the token (at most once a minute),
+  where 401 or 403 drops it too (`Endpoint::remove_relay`), which reruns the net report and moves its home to
+  n0's. iroh's `RelayConfig`, and so an `Endpoint` built from the map, prints the token in `Debug`, so nothing
+  holding an endpoint derives `Debug` and none is ever formatted
 - Pairing (`src/companion/invite.rs`, `join.rs`): `companion invite` asks the daemon to open an invite (the
   invite routes also need the owner token, `admin.token`, mode 0600 in the state directory, since the loopback
   check admits every account on the Mac. The token never crosses the socket: `/admin/owner/challenge` answers a

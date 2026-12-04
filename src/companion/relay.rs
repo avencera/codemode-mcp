@@ -113,6 +113,10 @@ impl PrivateRelay {
     /// n0's production relays and this one, with its token and without QUIC
     /// address discovery, which it does not serve; n0's keep that discovery
     /// and the fallback when this one is down
+    ///
+    /// iroh's `RelayConfig` prints its token in `Debug`, and so does an
+    /// `Endpoint` built from this map: never format either, nor derive
+    /// `Debug` on a type that holds one
     pub fn relay_map(&self) -> RelayMap {
         let map = iroh::defaults::prod::default_relay_map();
         let private =
@@ -257,29 +261,44 @@ async fn drop_when_refused(endpoint: Endpoint, relay: Arc<PrivateRelay>) -> Opti
     let mut statuses = endpoint.home_relay_status();
     let mut asked: Option<Instant> = None;
     loop {
-        let failing = statuses.get().iter().any(|status| {
-            status.url() == relay.url() && !status.is_connected() && status.last_error().is_some()
-        });
+        let home: Vec<_> = statuses
+            .get()
+            .into_iter()
+            .filter(|status| status.url() == relay.url() && !status.is_connected())
+            .collect();
+        // a relay that refuses inside its handshake, as iroh's own does, is
+        // reported as such; one that refuses before the upgrade is asked
+        let denied = home
+            .iter()
+            .any(|status| status.auth_denied_reason().is_some());
+        let failing = home.iter().any(|status| status.last_error().is_some());
         let due = asked.is_none_or(|at| at.elapsed() >= ADMISSION_RECHECK);
-        if failing && due {
+        let admission = if denied {
+            Some(Admission::Refused(
+                reqwest::StatusCode::UNAUTHORIZED.as_u16(),
+            ))
+        } else if failing && due {
             asked = Some(Instant::now());
-            match relay.admission().await {
-                Admission::Refused(status) => {
-                    endpoint.remove_relay(relay.url()).await;
-                    tracing::warn!(
-                        relay = %relay.url(),
-                        status,
-                        "the private relay refused this Mac's token; using n0's relays until \
-                         restart. Replace relay.token_file with the current token"
-                    );
+            Some(relay.admission().await)
+        } else {
+            None
+        };
+        match admission {
+            Some(Admission::Refused(status)) => {
+                endpoint.remove_relay(relay.url()).await;
+                tracing::warn!(
+                    relay = %relay.url(),
+                    status,
+                    "the private relay refused this Mac's token; using n0's relays until \
+                     restart. Replace relay.token_file with the current token"
+                );
 
-                    return Some(Admission::Refused(status));
-                }
-                Admission::Admitted => {}
-                Admission::Unknown(reason) => {
-                    tracing::debug!(relay = %relay.url(), %reason, "cannot ask the private relay");
-                }
+                return Some(Admission::Refused(status));
             }
+            Some(Admission::Unknown(reason)) => {
+                tracing::debug!(relay = %relay.url(), %reason, "cannot ask the private relay");
+            }
+            Some(Admission::Admitted) | None => {}
         }
 
         tokio::select! {

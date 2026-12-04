@@ -573,14 +573,16 @@ printed in errors or put in invites.
   latency, the gateway times relays over QUIC only, so on a network that blocks QUIC it gets no home relay
   (dialing out still works).
 - Spokes' takeover endpoints, `companion join` and the iPhone app use n0's relays only.
-- When the private relay refuses the token of a companion homed there (a 401 or 403 on its relay path), the
-  companion drops it, logs a warning naming `relay.token_file` and moves its home to n0's relays until it
+- When the private relay refuses the token of a companion homed there (a 401 or 403 on its relay path, or a
+  refusal inside the relay handshake), the companion drops it, logs a warning naming `relay.token_file` and moves its home to n0's relays until it
   restarts. A missing, unreadable, malformed or group-readable token file is logged at startup and leaves n0's
   relays only, so a bad token never takes a Mac offline.
 
 To rotate the token, add the new one to the relay's admitted list, replace the token file on every Mac with
 the new token (keeping mode 0600), restart the daemon and companion agents, and only then remove the old token
-from the relay. A Mac still on the old token after that falls back to n0's relays as above.
+from the relay. A Mac still on the old token after that falls back to n0's relays as above. A gateway still on
+the old token cannot reach companions homed on the private relay with the new one, which is why the old token
+stays admitted until every Mac has restarted with the new one.
 
 ## Approve from an iPhone
 
