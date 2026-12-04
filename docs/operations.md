@@ -573,8 +573,9 @@ home to one of them. So how a Mac uses the private relay depends on who dials it
   relays too, so every relay is timed over HTTPS alike: the private relay is home whenever it is the fastest, and
   stays home until another relay is clearly faster (under two thirds of its latency). The cost: the companion no longer learns its
   public address and port from relays, so a direct connection to a gateway on another network leans on its local
-  and tailnet addresses and on the addresses the gateway observes once connected, and may stay relayed longer
-  than with QAD. A peer without the token is refused by the relay and cannot reach a companion homed there, so
+  and tailnet addresses and on the addresses the gateway observes once connected. On the same network or tailnet,
+  or with a public address of its own, it still goes direct within a second. Behind NAT, with the gateway on
+  another network, it usually stays relayed through the private relay instead. A peer without the token is refused by the relay and cannot reach a companion homed there, so
   give every gateway of that companion the token too.
 - A gateway only dials through the private relay and keeps its home on n0's relays, which keep QAD, because
   phones and Macs joining with an invite dial it, and they do not hold the token. It skips HTTPS timing, so the
