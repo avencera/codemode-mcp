@@ -566,11 +566,12 @@ n0's relays, which keep DNS lookup and the fallback, and the private relay is us
 logged, printed in errors or put in invites.
 
 iroh keeps one home relay per endpoint, picked by latency. A relay without QAD is timed only over HTTPS, which
-iroh does every five minutes, while the checks in between time QAD relays alone and move the home to one of
-them. So how a Mac uses the private relay depends on who dials it:
+iroh does only in some of its periodic checks, while the checks that time QAD relays time only those and move the
+home to one of them. So how a Mac uses the private relay depends on who dials it:
 
-- A companion makes the private relay its home, since only its gateway dials it. It turns QAD off for n0's
-  relays too, so the home stays put between the five-minute checks. The cost: the companion no longer learns its
+- A companion may make the private relay its home, since only its gateway dials it. It turns QAD off for n0's
+  relays too, so every relay is timed over HTTPS alike: the private relay is home whenever it is the fastest, and
+  stays home until another relay is clearly faster (under two thirds of its latency). The cost: the companion no longer learns its
   public address and port from relays, so a direct connection to a gateway on another network leans on its local
   and tailnet addresses and on the addresses the gateway observes once connected, and may stay relayed longer
   than with QAD. A peer without the token is refused by the relay and cannot reach a companion homed there, so

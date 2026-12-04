@@ -855,19 +855,20 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   home relay per endpoint, chosen by latency, and a peer can use a token only for relays in its own map, so the
   private relay is a home only where every dialer holds the token: the companion endpoint (dialed only by its
   gateway), `RelayUse::Home`. HTTPS probes, the only way to time a QAD-less relay, run in full net reports
-  alone (every 5 minutes, `ProbePlan::with_last_report` plans none), and an incremental report picks the home
-  among the relays it timed, so `Home` turns QAD off for n0's entries too: incremental reports then time no
-  relay and the current home stays (`socket.rs` keeps `my_relay` when a report has no preferred relay). The
+  (every 5 minutes) and after a report whose latencies are empty (`ProbePlan::with_last_report` plans none
+  otherwise), and an incremental report picks the home among the relays it timed, so `Home` turns QAD off for
+  n0's entries too: every relay is then timed over HTTPS alike, a report that times none keeps the current home
+  (`socket.rs` keeps `my_relay` when a report has no preferred relay), and the home moves only to a relay under
+  two thirds of the current one's latency (`add_report_history_and_set_preferred_relay`). The private relay is
+  home when it is the fastest, which it usually is from the Cloudflare edge, not by priority. The
   gateway endpoint is dialed by phones and joining Macs, so it is `RelayUse::DialOnly`: n0's entries keep QAD
   and HTTPS probes are off (`NetReportConfig::https_probes`), which leaves the private relay without a latency
   and never home, while it can still dial companions homed there. The two are never combined: with both, no
   relay would ever be timed and there would be no home.
   Spoke takeover endpoints and `join` always use `N0`; the phone has no way to receive a token, so it stays on
   n0. iroh reports a relay's refusal as `auth_denied_reason` only when it comes inside the relay handshake; a
-  relay that answers 401 before the WebSocket upgrade can stay home and be retried for as long as later net
-  reports carry no latency for another relay: HTTPS probes, the only way to time a relay without QUIC address
-  discovery, run in full reports alone (every 5 minutes), and an incremental report without QUIC latencies keeps
-  the current home (with stock iroh 1.5, a loopback relay answering 401 beside n0's production relays stayed
+  relay that answers 401 before the WebSocket upgrade still answers its HTTPS probe, so it can stay home and be
+  retried for as long as it stays the fastest or reports time no other relay (with stock iroh 1.5, a loopback relay answering 401 beside n0's production relays stayed
   home for 2 minutes on one network and moved to n0 after about 20 seconds on another). So a companion endpoint
   homed on the private relay watches `home_relay_status`: an `auth_denied_reason` (a denial inside the
   handshake, which may be the relay's access policy rather than the token) drops the relay at once, and any other failure makes it ask `GET /relay` with the token (at most once a minute),

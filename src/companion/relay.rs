@@ -222,15 +222,18 @@ impl Relays {
 /// who dials it
 ///
 /// iroh keeps one home relay per endpoint, picked by latency. HTTPS probes,
-/// the only way to time a relay without QUIC address discovery (QAD), run in
-/// full net reports alone, every five minutes; the reports between them time
-/// QAD relays only and move the home to one of those. So an endpoint homes on
-/// the private relay only when no relay in its map has QAD
+/// the only way to time a relay without QUIC address discovery (QAD), run
+/// in full net reports and after a report that timed nothing; the reports
+/// that time QAD relays time only those and move the home to one of them.
+/// So an endpoint can home on the private relay only when no relay in its
+/// map has QAD
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayUse {
     /// May make the private relay its home, for an endpoint only token
-    /// holders dial: QAD is off for every relay, so between full reports no
-    /// relay is timed and the home stays. The endpoint no longer learns its
+    /// holders dial: QAD is off for every relay, so all are timed over HTTPS
+    /// alike and the private relay is home whenever it is the fastest, and
+    /// stays home until another is clearly faster. The endpoint no longer
+    /// learns its
     /// public address from relays, so holepunching leans on its local and
     /// tailnet addresses and the addresses peers observe on a connection
     Home,
