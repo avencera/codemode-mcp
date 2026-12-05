@@ -584,7 +584,7 @@ home to one of them. So how a Mac uses the private relay depends on who dials it
 - Spokes' takeover endpoints, `companion join` and the iPhone app use n0's relays only.
 - When the private relay refuses the token of a companion homed there (a 401 or 403 on its relay path, or a
   denial inside the relay handshake), the companion drops it, logs a warning naming `relay.token_file` and moves its home to n0's relays until it
-  restarts. A missing, unreadable, malformed or group-readable token file is logged at startup and leaves n0's
+  restarts. A missing, unreadable, malformed or group-readable token file, or a path that is not a regular file, is logged at startup and leaves n0's
   relays only, so a bad token never takes a Mac offline.
 
 To rotate the token, add the new one to the relay's admitted list, replace the token file on every Mac with

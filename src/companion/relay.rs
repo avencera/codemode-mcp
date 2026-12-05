@@ -69,6 +69,13 @@ pub enum RelayTokenError {
         /// The token file
         path: PathBuf,
     },
+    /// The path is not a plain file, such as a named pipe that would hold
+    /// startup waiting for a writer
+    #[error("relay.token_file {path} is not a regular file")]
+    NotAFile {
+        /// The token file
+        path: PathBuf,
+    },
     /// The file holds no single token
     #[error("relay.token_file {path} must hold one token of visible ASCII characters")]
     Malformed {
@@ -92,8 +99,11 @@ impl PrivateRelay {
             path: path.clone(),
             source,
         };
-        let mode = std::fs::metadata(&path).map_err(read)?.permissions().mode();
-        if mode & 0o077 != 0 {
+        let metadata = std::fs::metadata(&path).map_err(read)?;
+        if !metadata.is_file() {
+            return Err(RelayTokenError::NotAFile { path });
+        }
+        if metadata.permissions().mode() & 0o077 != 0 {
             return Err(RelayTokenError::Exposed { path });
         }
         let text = std::fs::read_to_string(&path).map_err(read)?;
@@ -385,16 +395,23 @@ mod tests {
 
     const TOKEN: &str = "test-relay-token-4f1c9a";
 
-    /// A relay on loopback that answers its probes and `relay_status` to
-    /// every request for its relay path, keeping the `Authorization` headers
-    /// it was sent
+    /// A relay on loopback that answers its probes after `ping_delay` and
+    /// `relay_status` to every request for its relay path, keeping the
+    /// `Authorization` headers it was sent
     async fn fake_relay(
         relay_status: StatusCode,
+        ping_delay: Duration,
     ) -> Result<(PrivateRelay, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
         let app = Router::new()
-            .route("/ping", get(|| async { StatusCode::OK }))
+            .route(
+                "/ping",
+                get(move || async move {
+                    tokio::time::sleep(ping_delay).await;
+                    StatusCode::OK
+                }),
+            )
             .route("/generate_204", get(|| async { StatusCode::NO_CONTENT }))
             .route(
                 "/relay",
@@ -425,16 +442,26 @@ mod tests {
     }
 
     /// A relay that refuses the token is dropped once the endpoint has made
-    /// it home, and the token is what was refused
+    /// it home, the token is what was refused, and the endpoint moves home to
+    /// the relay left in its map
     #[tokio::test]
     async fn a_home_relay_that_refuses_the_token_is_dropped()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (relay, seen) = fake_relay(StatusCode::UNAUTHORIZED).await?;
+        let (relay, seen) = fake_relay(StatusCode::UNAUTHORIZED, Duration::ZERO).await?;
         let relay = Arc::new(relay);
-        let only = RelayConfig::new(relay.url.clone(), None).with_auth_token(TOKEN);
+        // slower to answer its probe, so the refusing relay is home first
+        let (fallback, _) =
+            fake_relay(StatusCode::UPGRADE_REQUIRED, Duration::from_millis(300)).await?;
+        let map: RelayMap = [
+            RelayConfig::new(relay.url.clone(), None).with_auth_token(TOKEN),
+            RelayConfig::new(fallback.url.clone(), None),
+        ]
+        .into_iter()
+        .collect();
         let endpoint = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::generate())
-            .relay_mode(RelayMode::Custom(RelayMap::from(only)))
+            .relay_mode(RelayMode::Custom(map))
+            .net_report_config(RelayUse::Home.net_report())
             .bind()
             .await?;
 
@@ -451,6 +478,23 @@ mod tests {
         // iroh's own dial and the admission check both carried the token
         assert!(seen.len() >= 2, "{seen:?}");
         assert!(seen.iter().all(|auth| auth == &format!("Bearer {TOKEN}")));
+        // the relay left is timed over HTTPS alone, as every relay of a
+        // companion is, and taken as the new home
+        let mut statuses = endpoint.home_relay_status();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !statuses
+                .get()
+                .iter()
+                .any(|status| status.url() == fallback.url())
+            {
+                if statuses.updated().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await?;
+        let homes: Vec<_> = statuses.get().iter().map(|s| s.url().clone()).collect();
+        assert_eq!(homes, vec![fallback.url().clone()]);
         endpoint.close().await;
 
         Ok(())
@@ -460,10 +504,10 @@ mod tests {
     /// one does without the WebSocket upgrade, counts as admitting it
     #[tokio::test]
     async fn a_relay_that_takes_the_token_admits_it() -> Result<(), Box<dyn std::error::Error>> {
-        let (relay, _) = fake_relay(StatusCode::UPGRADE_REQUIRED).await?;
+        let (relay, _) = fake_relay(StatusCode::UPGRADE_REQUIRED, Duration::ZERO).await?;
         assert_eq!(relay.admission().await, Admission::Admitted);
 
-        let (relay, _) = fake_relay(StatusCode::FORBIDDEN).await?;
+        let (relay, _) = fake_relay(StatusCode::FORBIDDEN, Duration::ZERO).await?;
         assert_eq!(relay.admission().await, Admission::Refused(403));
 
         Ok(())

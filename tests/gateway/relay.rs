@@ -144,6 +144,25 @@ fn the_token_never_shows_in_debug_output_or_errors() -> Result<(), Box<dyn Error
     }
     assert_eq!(Relays::load(Some(section)), Relays::N0);
 
+    // a named pipe is refused before it is opened, which would wait for a
+    // writer and hold startup
+    let pipe = malformed.with_file_name("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(&pipe)
+        .status()?;
+    assert!(made.success(), "mkfifo failed");
+    let config = config_with_relay("https://relay.example.com", &pipe)?;
+    let section = config.relay.as_ref().ok_or("no relay section")?;
+    let error = PrivateRelay::load(section)
+        .err()
+        .ok_or("a named pipe was read")?;
+    assert!(
+        matches!(error, RelayTokenError::NotAFile { .. }),
+        "{error:?}"
+    );
+    assert_eq!(Relays::load(Some(section)), Relays::N0);
+
     // a missing file, such as before a rollout puts it in place, is n0 too
     let missing = malformed.with_file_name("missing");
     let config = config_with_relay("https://relay.example.com", &missing)?;
