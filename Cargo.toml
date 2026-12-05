@@ -36,6 +36,9 @@ aws-lc-rs = "1.18.2"
 # through rustls
 jsonwebtoken = { version = "11.1.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 monty-pool = "=1.1.0"
+# the key exchange order of iroh endpoints; already in the tree through
+# reqwest and iroh
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs"] }
 monty-types = "=1.1.0"
 num-bigint = "0.4"
 # the QR code of `companion invite`; text output only, so no image or SVG

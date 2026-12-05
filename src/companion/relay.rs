@@ -10,6 +10,8 @@
 
 use std::{fmt, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
+use rustls::{NamedGroup, crypto::CryptoProvider};
+
 use iroh::{
     Endpoint, NetReportConfig, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher as _,
     endpoint::{Builder, presets},
@@ -21,6 +23,24 @@ use crate::config::{PrivateRelayConfig, expand_home};
 
 /// How long the relay may take to answer whether it admits the token
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The TLS provider of every iroh endpoint: aws-lc-rs with X25519 as the
+/// first key share and the post-quantum hybrid last, still offered
+///
+/// rustls leads with X25519MLKEM768 when its `prefer-post-quantum` feature
+/// is on, as other crates' default features turn it on here, and n0's
+/// relays abort the QUIC address discovery handshake of such a ClientHello.
+/// An endpoint then never learns its public address, and one that times
+/// relays only over QAD, a gateway's, never gets a home relay
+pub(super) fn endpoint_crypto() -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // a stable sort keeps the classical groups' own order
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() == NamedGroup::X25519MLKEM768);
+
+    Arc::new(provider)
+}
 
 /// Least time between two admission checks while the relay keeps failing,
 /// so an outage costs one request a minute rather than one per retry
@@ -498,6 +518,23 @@ mod tests {
         endpoint.close().await;
 
         Ok(())
+    }
+
+    /// Endpoints lead with X25519 and still offer the post-quantum hybrid
+    #[test]
+    fn endpoints_lead_with_x25519() {
+        let groups: Vec<_> = endpoint_crypto()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+
+        assert_eq!(groups.first(), Some(&NamedGroup::X25519), "{groups:?}");
+        assert_eq!(
+            groups.last(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
     }
 
     /// A relay that takes the token and only declines a plain request, as

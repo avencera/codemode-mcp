@@ -845,7 +845,11 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   `not_allowed`, `denied`, `read_failed`; creates and writes add their own), bodies capped at 64 KiB both ways (a larger value is refused as
   `read_failed`). Only the companion advertises the ALPN; the gateway dials it, and accepts only pairing, only
   while an invite is open. `discovery = true` uses n0's relays and DNS, publishing each endpoint's addresses
-  there; `false` dials only configured `addrs`
+  there; `false` dials only configured `addrs`. Every endpoint gets its own TLS provider (`endpoint_crypto`):
+  aws-lc-rs with X25519 as the first key share and X25519MLKEM768 last. Other crates' default features turn on
+  rustls's `prefer-post-quantum`, which leads with the hybrid, and n0's relays abort the QUIC address
+  discovery (QAD) handshake of such a ClientHello, so an endpoint never learned its public address and a
+  gateway timing relays over QAD alone had no home relay
 - Private relay (`src/companion/relay.rs`): `[relay]` (`url`, `token_file`) is parsed at startup into `Relays`,
   `N0` (exactly `presets::N0`) or `Private` (a `PrivateRelay` that always carries its `RelayToken`, whose
   `Debug` is redacted and which has no `Display` or `Serialize`). A token file that is missing, unreadable,

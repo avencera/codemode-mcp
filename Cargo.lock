@@ -1131,6 +1131,7 @@ dependencies = [
  "ruff_python_parser",
  "ruff_text_size",
  "rustix 1.1.5",
+ "rustls",
  "schemars 1.2.2",
  "security-framework",
  "serde",
