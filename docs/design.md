@@ -859,8 +859,9 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   otherwise), and an incremental report picks the home among the relays it timed, so `Home` turns QAD off for
   n0's entries too: every relay is then timed over HTTPS alike, a report that times none keeps the current home
   (`socket.rs` keeps `my_relay` when a report has no preferred relay), and the home moves only to a relay under
-  two thirds of the current one's latency (`add_report_history_and_set_preferred_relay`). The private relay is
-  home when it is the fastest, which it usually is from the Cloudflare edge, not by priority. The
+  two thirds of the current one's latency (`add_report_history_and_set_preferred_relay`). So the private relay
+  becomes home by latency, not priority: when it is the first relay timed, or later when it is that much faster
+  than the current home, as the nearby Cloudflare edge usually is. The
   gateway endpoint is dialed by phones and joining Macs, so it is `RelayUse::DialOnly`: n0's entries keep QAD
   and HTTPS probes are off (`NetReportConfig::https_probes`), which leaves the private relay without a latency
   and never home, while it can still dial companions homed there. The two are never combined: with both, no

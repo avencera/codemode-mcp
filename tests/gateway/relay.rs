@@ -12,8 +12,7 @@ use codemode_mcp::{
     config::Config,
 };
 
-/// A made-up token; the production one never leaves 1Password and the
-/// machines' own token files
+/// A made-up token, so no real one is ever committed
 const TOKEN: &str = "test-relay-token-4f1c9a";
 
 /// A fresh directory with a token file holding `contents` at `mode`

@@ -570,8 +570,9 @@ iroh does only in some of its periodic checks, while the checks that time QAD re
 home to one of them. So how a Mac uses the private relay depends on who dials it:
 
 - A companion may make the private relay its home, since only its gateway dials it. It turns QAD off for n0's
-  relays too, so every relay is timed over HTTPS alike: the private relay is home whenever it is the fastest, and
-  stays home until another relay is clearly faster (under two thirds of its latency). The cost: the companion no longer learns its
+  relays too, so every relay is timed over HTTPS alike. A relay replaces the current home only when it takes under
+  two thirds of the home's latency, so being a little faster is not enough: the private relay becomes home when it
+  is clearly the fastest, and stays home until another relay is clearly faster in turn. The cost: the companion no longer learns its
   public address and port from relays, so a direct connection to a gateway on another network leans on its local
   and tailnet addresses and on the addresses the gateway observes once connected. On the same network or tailnet,
   or with a public address of its own, it still goes direct within a second. Behind NAT, with the gateway on
