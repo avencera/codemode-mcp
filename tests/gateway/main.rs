@@ -15,6 +15,7 @@ mod mac;
 mod oauth;
 mod op_write;
 mod phone;
+mod relay;
 mod secrets;
 mod service;
 mod session_less;

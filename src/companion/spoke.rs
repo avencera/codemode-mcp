@@ -29,7 +29,7 @@ use iroh::{Endpoint, EndpointId, endpoint::Connection};
 use tokio::{sync::watch, time::Instant};
 
 use super::{
-    HANDSHAKE_TIMEOUT, Role, bind_endpoint,
+    HANDSHAKE_TIMEOUT, Reach, Relays, Role, bind_endpoint,
     identity::load_or_create,
     takeover::{TakeoverHost, TakeoverPhone, serve_takeover},
 };
@@ -78,7 +78,8 @@ pub struct SpokeTakeovers {
 
 impl SpokeTakeovers {
     /// Binds the endpoint with the key in `state_dir`, on `listen` or any
-    /// free port, with n0's relays and discovery when `discovery` is set,
+    /// free port, with n0's relays and discovery when `discovery` is set
+    /// (never a private relay: phones, which cannot hold its token, dial it),
     /// and serves `host`'s sessions to the phones the hub vouches for,
     /// asking it for them `every` so often
     pub async fn bind(
@@ -90,7 +91,13 @@ impl SpokeTakeovers {
     ) -> Result<Arc<Self>, String> {
         let file = state_dir.join(IDENTITY_FILE);
         let key = load_or_create(Role::Gateway, Some(&file)).map_err(|error| error.to_string())?;
-        let endpoint = bind_endpoint(Role::Gateway, key, discovery, listen).await?;
+        let endpoint = bind_endpoint(
+            Role::Gateway,
+            key,
+            &Reach::new(discovery, Relays::N0),
+            listen,
+        )
+        .await?;
         endpoint.set_alpns(vec![TAKEOVER_ALPN.to_vec()]);
         // the id a `machine=` takeover link names this spoke by
         tracing::info!(id = %endpoint.id(), "Serving takeovers of this spoke's browser sessions");

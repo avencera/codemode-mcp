@@ -16,6 +16,7 @@ mod join;
 mod pair;
 mod phone;
 mod program;
+mod relay;
 mod server;
 pub mod spoke;
 mod takeover;
@@ -38,6 +39,7 @@ pub use program::{
     ProgramAsk, ProgramRead, ProgramReadError, ProgramTarget, ProgramValues, SignInAsk,
     checked_query,
 };
+pub use relay::{Admission, PrivateRelay, Reach, RelayToken, RelayTokenError, RelayUse, Relays};
 pub use server::{CompanionHandle, ServeError, serve};
 pub use takeover::{
     BrowserMachines, HandoffOffer, SessionList, TakeoverHost, TakeoverOpen, TakeoverPhone,
@@ -65,7 +67,7 @@ use crate::{
 
 use iroh::{
     Endpoint,
-    endpoint::{Connection, RecvStream, SendStream, presets},
+    endpoint::{Connection, RecvStream, SendStream},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -133,21 +135,18 @@ async fn answer(send: &mut SendStream, response: &impl Serialize) -> bool {
 /// the handshake instead of queueing unaccepted, except [`PAIR_ALPN`] while
 /// an invite is open
 ///
-/// With `discovery` it uses n0's relays and DNS lookup, so peers find each
-/// other by id alone. Without, it has neither and peers must dial known
-/// addresses; it also never waits for a relay, which would never come
+/// With discovery it uses n0's DNS lookup and the relays `reach` names, so
+/// peers find each other by id alone; a private relay is a home only for a
+/// companion (see [`Reach::builder`]). Without, it has neither and peers must
+/// dial known addresses; it also never waits for a relay, which would never
+/// come
 async fn bind_endpoint(
     role: Role,
     secret_key: iroh::SecretKey,
-    discovery: bool,
+    reach: &Reach,
     listen: Option<std::net::SocketAddr>,
 ) -> Result<Endpoint, String> {
-    let builder = if discovery {
-        Endpoint::builder(presets::N0)
-    } else {
-        Endpoint::builder(presets::Minimal)
-    };
-    let mut builder = builder.secret_key(secret_key);
+    let mut builder = reach.builder(role).secret_key(secret_key);
     if role == Role::Companion {
         builder = builder.alpns(vec![ALPN.to_vec()]);
     }
@@ -157,10 +156,13 @@ async fn bind_endpoint(
             .map_err(|error| format!("cannot listen on {listen}: {error}"))?;
     }
 
-    builder
+    let endpoint = builder
         .bind()
         .await
-        .map_err(|error| format!("cannot bind the iroh endpoint: {error}"))
+        .map_err(|error| format!("cannot bind the iroh endpoint: {error}"))?;
+    reach.guard(role, &endpoint);
+
+    Ok(endpoint)
 }
 
 /// This host's name up to the first dot, which names the Mac in tickets and

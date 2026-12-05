@@ -17,7 +17,7 @@ use tokio::{
 use super::{
     ALPN, ASK_TIMEOUT, CompanionCreateRequest, CompanionCreateResponse, CompanionErrorCode,
     CompanionRequest, CompanionResponse, CreatedItem, Hangup, IdentityError, MALFORMED_REQUEST,
-    MAX_BODY_BYTES, NewItem, Role,
+    MAX_BODY_BYTES, NewItem, Reach, Relays, Role,
     apns::Apns,
     bind_endpoint,
     invite::Invites,
@@ -159,6 +159,8 @@ pub struct Companions {
     /// copies of what was read before it
     pub(super) known: OnceLock<Arc<Mutex<HashMap<String, String>>>>,
     pub(super) discovery: bool,
+    /// The relays the endpoint uses with discovery
+    relays: Relays,
     listen: Option<SocketAddr>,
     identity_file: Option<PathBuf>,
     /// The config file a registered companion is appended to
@@ -179,11 +181,13 @@ pub struct Companions {
 
 impl Companions {
     /// The companions and phones named in `config` that `trust` vouches
-    /// for; one registering with an invite is appended to `config_path`.
+    /// for, reached through `relays` with discovery; one registering with an
+    /// invite is appended to `config_path`.
     /// Values sealed to the phones are kept in `store`, and pairing is
     /// approved on `on_mac`
     pub fn new(
         config: &SecretsConfig,
+        relays: Relays,
         config_path: Option<PathBuf>,
         store: Option<Store>,
         trust: DeviceTrust,
@@ -232,6 +236,7 @@ impl Companions {
             links: Links::default(),
             known: OnceLock::new(),
             discovery: config.discovery,
+            relays,
             listen: config.listen,
             identity_file: config.identity_file.clone(),
             config_path,
@@ -316,9 +321,14 @@ impl Companions {
                     .await
                     .map_err(|error| CompanionFailure::Identity(error.to_string()))?;
 
-                bind_endpoint(Role::Gateway, key, self.discovery, self.listen)
-                    .await
-                    .map_err(CompanionFailure::Identity)
+                bind_endpoint(
+                    Role::Gateway,
+                    key,
+                    &Reach::new(self.discovery, self.relays.clone()),
+                    self.listen,
+                )
+                .await
+                .map_err(CompanionFailure::Identity)
             })
             .await
     }

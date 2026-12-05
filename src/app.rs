@@ -9,7 +9,7 @@ use std::{
 use crate::{
     admin::attach_action,
     approvals::{AdminAction, Approvals, NO_APPROVAL_PAGE, NO_NOTIFIER, Remote},
-    companion::{DeviceTrust, TakeoverHost, spoke::SpokeTakeovers},
+    companion::{DeviceTrust, Relays, TakeoverHost, spoke::SpokeTakeovers},
     config::{Config, ConfigError},
     executions::Executions,
     executor::{Executor, ExecutorError},
@@ -213,6 +213,7 @@ impl App {
         };
         let mut secrets = Secrets::new(
             &config.secrets,
+            Relays::load(config.relay.as_ref()),
             config.path().map(Path::to_owned),
             presence,
             Some(store.clone()),

@@ -1783,7 +1783,8 @@ async fn companion_serve_command(config: Config) -> Result<()> {
     #[cfg(not(target_os = "macos"))]
     let mac: Option<Arc<dyn codemode_mcp::mac::Mac>> = None;
 
-    let handle = companion::serve(companion_config, mac).await?;
+    let relays = companion::Relays::load(config.relay.as_ref());
+    let handle = companion::serve(companion_config, relays, mac).await?;
     tracing::info!(id = %handle.id(), addrs = ?handle.bound_addrs(), "companion is serving");
 
     shutdown_signal().await;

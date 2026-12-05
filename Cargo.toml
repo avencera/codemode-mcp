@@ -27,7 +27,7 @@ hmac = "0.13.0"
 http = "1.5.0"
 # no portmapper (it opens router ports) and no metrics; rustls already uses
 # aws-lc-rs, so iroh does too
-iroh = { version = "1.3.0", default-features = false, features = ["tls-aws-lc-rs", "fast-apple-datapath"] }
+iroh = { version = "1.5.0", default-features = false, features = ["tls-aws-lc-rs", "fast-apple-datapath"] }
 jiff = "0.2.38"
 # seals the secrets a stopping daemon hands to the next one; in the tree
 # already through rustls, and the fake APNs server's test key uses it too

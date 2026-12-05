@@ -8,7 +8,7 @@ use std::{
 };
 
 use companion_wire::mobile::SealKey;
-use iroh::EndpointId;
+use iroh::{EndpointId, RelayUrl};
 use serde::Deserialize;
 
 use crate::{
@@ -160,6 +160,9 @@ pub struct Config {
     /// The hub Mac this daemon is a spoke of; unset on the hub itself
     #[serde(default)]
     pub hub: Option<HubConfig>,
+    /// A private iroh relay this Mac uses beside n0's when discovery is on
+    #[serde(default)]
+    pub relay: Option<PrivateRelayConfig>,
     /// Upstream MCP servers by name
     #[serde(default)]
     pub servers: BTreeMap<String, ServerConfig>,
@@ -195,6 +198,7 @@ impl Default for Config {
             secrets: SecretsConfig::default(),
             companion: None,
             hub: None,
+            relay: None,
             servers: BTreeMap::new(),
             path: None,
             server_files: BTreeMap::new(),
@@ -477,6 +481,9 @@ impl Config {
         if let Some(hub) = &self.hub {
             hub.validate()?;
         }
+        if let Some(relay) = &self.relay {
+            relay.validate()?;
+        }
 
         for (name, server) in &self.servers {
             if name.is_empty() {
@@ -736,6 +743,56 @@ impl CompanionConfig {
     /// Whether items may be created in `vault`, matched exactly
     pub fn allows_create(&self, vault: &str) -> bool {
         self.create_vaults.iter().any(|allowed| allowed == vault)
+    }
+}
+
+/// `[relay]`: a private iroh relay that admits only endpoints presenting its
+/// bearer token, used beside n0's relays while discovery is on
+///
+/// Every Mac that dials an endpoint homed on it needs the token too, so set
+/// it on a gateway and on all of its companions together
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrivateRelayConfig {
+    /// The relay, e.g. `https://relay.example.com`
+    pub url: RelayUrl,
+    /// File holding the bearer token on one line (mode 0600), read when the
+    /// daemon or companion starts; replace it and restart to rotate
+    pub token_file: PathBuf,
+}
+
+impl PrivateRelayConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        // the token rides in a header, so only TLS may carry it off this
+        // machine; plain http is for a relay on loopback
+        let loopback = self.url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        });
+        let secure = match self.url.scheme() {
+            "https" => true,
+            "http" => loopback,
+            _ => false,
+        };
+        if !secure || !self.url.username().is_empty() || self.url.password().is_some() {
+            return Err(ConfigError::Invalid(format!(
+                "relay.url must be an https:// URL without a user or password (http:// only on \
+                 loopback), got a {}:// URL",
+                self.url.scheme()
+            )));
+        }
+        if !expand_home(&self.token_file).is_absolute() {
+            return Err(ConfigError::Invalid(format!(
+                "relay.token_file must be an absolute path (or start with ~/), got {}",
+                self.token_file.display()
+            )));
+        }
+
+        Ok(())
     }
 }
 
