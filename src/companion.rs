@@ -146,7 +146,10 @@ async fn bind_endpoint(
     reach: &Reach,
     listen: Option<std::net::SocketAddr>,
 ) -> Result<Endpoint, String> {
-    let mut builder = reach.builder(role).secret_key(secret_key);
+    let mut builder = reach
+        .builder(role)
+        .secret_key(secret_key)
+        .crypto_provider(relay::endpoint_crypto());
     if role == Role::Companion {
         builder = builder.alpns(vec![ALPN.to_vec()]);
     }
