@@ -1015,10 +1015,17 @@ async fn op_write(
     };
     let count = values.len();
     let noun = if count == 1 { "value" } else { "values" };
-    eprintln!(
-        "Asking the owner to approve writing {count} {noun} to 1Password: Touch ID on this Mac or a \
-         companion Mac..."
-    );
+    match &config.hub {
+        Some(hub) => eprintln!(
+            "Asking the owner to approve writing {count} {noun} to 1Password on hub {} or a \
+             companion Mac...",
+            hub.host
+        ),
+        None => eprintln!(
+            "Asking the owner to approve writing {count} {noun} to 1Password: Touch ID on this \
+             Mac or a companion Mac..."
+        ),
+    }
     let request = admin::OpWriteRequest {
         values,
         reason: Some(reason),
@@ -2528,10 +2535,17 @@ async fn op_command(config: &Config, command: OpCommand) -> Result<()> {
                 companion::checked_query(query).map_err(|message| eyre!("refused: {message}"))?;
             }
 
-            eprintln!(
-                "Asking the owner to approve a 1Password search: Touch ID on this Mac or a \
-                 companion Mac..."
-            );
+            match &config.hub {
+                Some(hub) => eprintln!(
+                    "Asking the owner to approve a 1Password search on hub {} or a companion \
+                     Mac...",
+                    hub.host
+                ),
+                None => eprintln!(
+                    "Asking the owner to approve a 1Password search: Touch ID on this Mac or a \
+                     companion Mac..."
+                ),
+            }
             // the daemon asks once for finds with the same reason that arrive
             // together, so every query is sent at once
             let mut finds = tokio::task::JoinSet::new();
@@ -2983,10 +2997,17 @@ async fn program_values(
 ) -> Result<Vec<ProgramValue>> {
     let count = request.targets.len();
     let noun = if count == 1 { "value" } else { "values" };
-    eprintln!(
-        "Asking the owner to approve {count} 1Password {noun}: Touch ID on this Mac, or the \
-         phone or a companion Mac..."
-    );
+    match &config.hub {
+        Some(hub) => eprintln!(
+            "Asking the owner to approve {count} 1Password {noun} on hub {}, the phone or a \
+             companion Mac...",
+            hub.host
+        ),
+        None => eprintln!(
+            "Asking the owner to approve {count} 1Password {noun}: Touch ID on this Mac, or the \
+             phone or a companion Mac..."
+        ),
+    }
     let response: admin::OpReadResponse =
         admin_post_as_owner(config, "/admin/op/read", &request).await?;
 

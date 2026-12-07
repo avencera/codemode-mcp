@@ -933,10 +933,8 @@ async fn a_spoke_writes_through_the_hub_and_forgets_its_own_copy() -> TestResult
     else {
         return Ok(());
     };
-    let spoke_extra = format!(
-        "[hub]\nhost = \"127.0.0.1:{port}\"\nexclude = [\"fixture\"]\n",
-        port = hub.server.local_addr().port()
-    );
+    let hub_host = format!("127.0.0.1:{}", hub.server.local_addr().port());
+    let spoke_extra = format!("[hub]\nhost = \"{hub_host}\"\nexclude = [\"fixture\"]\n");
     let Some(spoke) = Harness::with(Setup {
         extra: &spoke_extra,
         ..Setup::default()
@@ -969,6 +967,12 @@ async fn a_spoke_writes_through_the_hub_and_forgets_its_own_copy() -> TestResult
         .await?;
     assert!(ok, "{stderr}");
     assert_eq!(stdout, format!("set {REFERENCE}\n"));
+    assert!(
+        stderr.contains(&format!("on hub {hub_host}"))
+            && stderr.contains(&format!("Approved and written on hub {hub_host}"))
+            && !stderr.contains("this Mac"),
+        "{stderr}"
+    );
     assert_unseen(&op, &format!("{stdout}{stderr}"));
     // the hub's Mac asked, naming the spoke in the reason; the trailing
     // newline was not written
@@ -986,6 +990,22 @@ async fn a_spoke_writes_through_the_hub_and_forgets_its_own_copy() -> TestResult
     // neither the spoke nor the hub hands out the old value again
     assert_eq!(on_spoke.read_reference(REFERENCE).await?, NEW);
     assert_eq!(reads(&op, REFERENCE), 2);
+
+    // when the hub cannot authenticate, the spoke error names the hub host
+    // instead of an ambiguous "this Mac"
+    hub_mac.set_answer(Some(TouchId::Unavailable));
+    let (ok, _, stderr) = spoke
+        .cli_with_stdin(
+            &["op", "write", REFERENCE, "--reason", "rotate X token again"],
+            format!("{NEW}\n").as_bytes(),
+        )
+        .await?;
+    assert!(!ok);
+    assert!(
+        stderr.contains(&format!("hub {hub_host}: Touch ID is unavailable"))
+            && !stderr.contains("this Mac"),
+        "{stderr}"
+    );
 
     spoke.stop().await?;
     hub.stop().await

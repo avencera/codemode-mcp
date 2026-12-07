@@ -134,9 +134,12 @@ idempotent. `tools/list_changed` refreshes the catalog
   read through CoreGraphics), a tool call is asked there first and the ntfy push waits
   `notify.mac.escalate_after_secs` (60), going out only if the request is still pending. Presence is checked
   again every 2 seconds while it waits, so a locked screen or an idle owner sends the push at once. The Mac
-  shows a Touch ID prompt (LocalAuthentication, biometrics only, no password fallback) naming the call, what a
-  fingerprint grants, the client, and the `thread` and `reason` the agent passed to `execute` (optional, cut at
-  60 and 160 characters, persisted with the request but never logged). The fingerprint approves with the
+  shows a LocalAuthentication prompt — Touch ID or Apple Watch first (no password button while biometrics or a
+  Watch work), then Apple Watch alone, falling back to the macOS password (`DeviceOwnerAuthentication`) when
+  biometrics and Watch are locked out or unavailable (which also clears `BiometryLockout` and works on a Mac
+  without a Touch ID sensor or in clamshell mode) — naming the call, what approving grants, the client, and the
+  `thread` and `reason` the agent passed to `execute` (optional, cut at
+  60 and 160 characters, persisted with the request but never logged). The approval grants the
   longest grant of the narrowest kind allowed: a 60 minute session grant, else a 60 minute client grant, else
   once, so `per_call` tools are approved once. Agent-chosen text (client name, thread, reason) is quoted with
   quotes escaped, and line breaks, Unicode line separators, invisible and direction-changing characters are
@@ -144,10 +147,10 @@ idempotent. `tools/list_changed` refreshes the catalog
   prompt's other button, "Open Page", opens the approval page in the default browser for other choices and
   starts the push delay over. A prompt the system takes down (the screen locked) sends the push at once, and
   one still up when the request is decided elsewhere is taken down. Prompts show one at a time, a second apart
-  however the previous one ended, so a touch meant for one cannot land on the next. Without Touch ID (no
-  sensor, none enrolled, `notify.mac.touch_id = false`) the Mac shows a notification through
+  however the previous one ended, so a touch meant for one cannot land on the next. When Mac authentication is
+  unavailable or `notify.mac.touch_id = false`, the Mac shows a notification through
   `terminal-notifier` whose click opens the page. Presence only picks where the request appears first:
-  approval still takes a fingerprint or a passkey assertion. Admin requests never offer Touch ID; on the Mac
+  approval still takes owner authentication on the Mac or a passkey assertion. Admin requests never offer Touch ID; on the Mac
   they show the notification and the push goes out at once. `notify.mac.enabled = false` asks on the phone only
 - `GET /approve/{id}` (server-rendered, mobile layout, all agent-supplied text escaped, strict CSP) shows the
   client, `server.tool`, pretty-printed arguments, the script and the time left; for a batch, each call's

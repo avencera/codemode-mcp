@@ -393,6 +393,12 @@ impl HubClient {
         Ok(answer.verdict)
     }
 
+    /// How this hub is named in spoke-facing sources and errors, instead of
+    /// the hub's own `this Mac`
+    fn hub_label(&self) -> String {
+        format!("hub {}", self.filter.host)
+    }
+
     /// A program's read, approved and read on the hub; the values come back
     /// over the tailnet
     pub async fn read_for_program(
@@ -412,8 +418,25 @@ impl HubClient {
             .post("/op/read", &call, PATIENT)
             .await
             .map_err(|error| ProgramReadError::Failed(error.to_string()))?;
+        let hub = self.hub_label();
 
-        answer.into_program_read()
+        match answer.into_program_read() {
+            Ok(ProgramRead::Values(mut values)) => {
+                values.source = relabel_hub_source(values.source, &hub);
+                Ok(ProgramRead::Values(values))
+            }
+            Ok(ProgramRead::Found(mut found)) => {
+                found.source = relabel_hub_source(found.source, &hub);
+                Ok(ProgramRead::Found(found))
+            }
+            Err(ProgramReadError::Denied(message)) => {
+                Err(ProgramReadError::Denied(relabel_hub_message(message, &hub)))
+            }
+            Err(ProgramReadError::Failed(message)) => {
+                Err(ProgramReadError::Failed(relabel_hub_message(message, &hub)))
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// A program's find, approved and run on the hub
@@ -426,8 +449,21 @@ impl HubClient {
             .post("/op/find", &request, PATIENT)
             .await
             .map_err(|error| ProgramReadError::Failed(error.to_string()))?;
+        let hub = self.hub_label();
 
-        answer.into_program_found()
+        match answer.into_program_found() {
+            Ok(mut found) => {
+                found.source = relabel_hub_source(found.source, &hub);
+                Ok(found)
+            }
+            Err(ProgramReadError::Denied(message)) => {
+                Err(ProgramReadError::Denied(relabel_hub_message(message, &hub)))
+            }
+            Err(ProgramReadError::Failed(message)) => {
+                Err(ProgramReadError::Failed(relabel_hub_message(message, &hub)))
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// A program's write, approved and written on the hub, which forgets
@@ -483,8 +519,24 @@ impl HubClient {
                         ))
                     }
                 })?;
+        let hub = self.hub_label();
 
-        answer.into_program_written()
+        match answer.into_program_written() {
+            Ok(mut written) => {
+                written.source = relabel_hub_source(written.source, &hub);
+                Ok(written)
+            }
+            Err(ProgramWriteError::Denied(message)) => Err(ProgramWriteError::Denied(
+                relabel_hub_message(message, &hub),
+            )),
+            Err(ProgramWriteError::Failed(message)) => Err(ProgramWriteError::Failed(
+                relabel_hub_message(message, &hub),
+            )),
+            Err(ProgramWriteError::Unconfirmed(message)) => Err(ProgramWriteError::Unconfirmed(
+                relabel_hub_message(message, &hub),
+            )),
+            Err(other) => Err(other),
+        }
     }
 
     /// The values of `references` for the server `consumer` of this spoke,
@@ -754,4 +806,110 @@ fn load_or_create_id(state_dir: &Path) -> Result<String, String> {
         .map_err(|error| format!("could not write {}: {error}", path.display()))?;
 
     Ok(id)
+}
+
+/// Replaces the hub's own `this Mac` source label with `hub`, leaving
+/// companion and phone names untouched
+fn relabel_hub_source(source: String, hub: &str) -> String {
+    if source == "this Mac" {
+        hub.to_owned()
+    } else {
+        source
+    }
+}
+
+/// Replaces the hub's own `this Mac` prefix or away wording in a failure or
+/// denial message with `hub`, without rewriting companion clauses such as
+/// `mba: write_failed: Touch ID is unavailable on this Mac`
+fn relabel_hub_message(message: String, hub: &str) -> String {
+    let mut out = message;
+    for prefix in [
+        "nobody can approve this: the owner is away from ",
+        "the owner is away from ",
+    ] {
+        if let Some(rest) = out
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix("this Mac"))
+        {
+            out = format!("{prefix}{hub}{rest}");
+        }
+    }
+    for prefix in ["", "nobody can write this: "] {
+        if let Some(rest) = out
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix("this Mac: "))
+        {
+            out = format!("{prefix}{hub}: {rest}");
+        }
+    }
+    if out.contains("; this Mac: ") {
+        out = out.replace("; this Mac: ", &format!("; {hub}: "));
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{relabel_hub_message, relabel_hub_source};
+
+    #[test]
+    fn relabels_only_the_hubs_own_this_mac_references() {
+        assert_eq!(
+            relabel_hub_source("this Mac".to_owned(), "hub main"),
+            "hub main"
+        );
+        assert_eq!(
+            relabel_hub_source("Praveens-MacBook-Air".to_owned(), "hub main"),
+            "Praveens-MacBook-Air"
+        );
+
+        assert_eq!(
+            relabel_hub_message(
+                "this Mac: Touch ID is unavailable; Praveens-MacBook-Air: write_failed: Touch ID \
+                 is unavailable on this Mac"
+                    .to_owned(),
+                "hub main",
+            ),
+            "hub main: Touch ID is unavailable; Praveens-MacBook-Air: write_failed: Touch ID is \
+             unavailable on this Mac"
+        );
+        assert_eq!(
+            relabel_hub_message(
+                "Praveens-MacBook-Air: write_failed: the prompt was taken down; the owner seems \
+                 away from this Mac; this Mac: Touch ID is unavailable"
+                    .to_owned(),
+                "hub main",
+            ),
+            "Praveens-MacBook-Air: write_failed: the prompt was taken down; the owner seems away \
+             from this Mac; hub main: Touch ID is unavailable"
+        );
+        assert_eq!(
+            relabel_hub_message(
+                "nobody can write this: this Mac: Work is not in [secrets] write_vaults, and no \
+                 companion Mac is paired"
+                    .to_owned(),
+                "hub main",
+            ),
+            "nobody can write this: hub main: Work is not in [secrets] write_vaults, and no \
+             companion Mac is paired"
+        );
+        assert_eq!(
+            relabel_hub_message(
+                "nobody can approve this: the owner is away from this Mac and no companion Mac or \
+                 phone is paired"
+                    .to_owned(),
+                "hub main",
+            ),
+            "nobody can approve this: the owner is away from hub main and no companion Mac or \
+             phone is paired"
+        );
+        assert_eq!(
+            relabel_hub_message(
+                "the owner is away from this Mac and no companion Mac is paired; hint".to_owned(),
+                "hub main",
+            ),
+            "the owner is away from hub main and no companion Mac is paired; hint"
+        );
+    }
 }

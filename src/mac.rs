@@ -3,8 +3,9 @@
 //! screen the `logins` server types into
 //!
 //! Presence only decides where a request is shown first. Approval still
-//! takes something an agent on the same Mac cannot produce: a fingerprint
-//! on the Touch ID sensor, or a passkey assertion on the approval page
+//! takes owner authentication on the Mac (Touch ID, Apple Watch, or macOS
+//! password when biometrics and Watch are locked out or unavailable) or a
+//! passkey assertion on the approval page
 
 #[cfg(target_os = "macos")]
 mod macos;
