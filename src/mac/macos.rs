@@ -183,23 +183,95 @@ impl Drop for Showing {
 /// How an evaluation ended
 type Reply = Result<(), LAError>;
 
-fn evaluate(reason: &str, cancel: &str) -> Result<(Context, oneshot::Receiver<Reply>), TouchId> {
+/// Policies tried in order: Touch ID or Apple Watch first (no password button
+/// while biometrics or a Watch work), then Apple Watch alone (works even while
+/// Touch ID is locked out), then macOS password (`DeviceOwnerAuthentication`,
+/// which also clears Touch ID lockout and works without a Touch ID sensor or
+/// in clamshell mode)
+const POLICIES: [LAPolicy; 3] = [
+    LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion,
+    LAPolicy::DeviceOwnerAuthenticationWithCompanion,
+    LAPolicy::DeviceOwnerAuthentication,
+];
+
+fn policy_name(policy: LAPolicy) -> &'static str {
+    match policy {
+        LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion => "biometrics_or_companion",
+        LAPolicy::DeviceOwnerAuthenticationWithCompanion => "companion",
+        LAPolicy::DeviceOwnerAuthentication => "device_owner_authentication",
+        LAPolicy::DeviceOwnerAuthenticationWithBiometrics => "biometrics",
+        _ => "other",
+    }
+}
+
+/// Whether an error from a biometrics or companion policy should try the next
+/// policy in [`POLICIES`]; user cancels, system cancels and non-interactive
+/// sessions never fall back
+fn can_fallback(error: LAError) -> bool {
+    matches!(
+        error,
+        LAError::AuthenticationFailed
+            | LAError::BiometryLockout
+            | LAError::BiometryNotAvailable
+            | LAError::BiometryNotEnrolled
+            | LAError::BiometryNotPaired
+            | LAError::BiometryDisconnected
+            | LAError::CompanionNotAvailable
+    )
+}
+
+/// Picks the first policy in `POLICIES[start..]` that `can_evaluate` accepts
+fn pick_policy(
+    start: usize,
+    mut can_evaluate: impl FnMut(LAPolicy) -> Result<(), LAError>,
+) -> Result<(usize, LAPolicy), LAError> {
+    let mut last_error = LAError::BiometryNotAvailable;
+    for (offset, &policy) in POLICIES.get(start..).unwrap_or_default().iter().enumerate() {
+        match can_evaluate(policy) {
+            Ok(()) => return Ok((start + offset, policy)),
+            Err(error) => {
+                tracing::info!(
+                    policy = policy_name(policy),
+                    code = error.0,
+                    "macOS authentication policy is not available"
+                );
+                last_error = error;
+                if !can_fallback(error) {
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    Err(last_error)
+}
+
+fn evaluate_from(
+    start: usize,
+    reason: &str,
+    cancel: &str,
+) -> Result<(usize, LAPolicy, Context, oneshot::Receiver<Reply>), TouchId> {
     let context = Context(unsafe { LAContext::new() });
-    let policy = LAPolicy::DeviceOwnerAuthenticationWithBiometrics;
-    // biometrics only: a password field could be typed into by anything that
-    // drives the keyboard, a fingerprint cannot
+    let Ok((index, policy)) = pick_policy(start, |policy| {
+        unsafe { context.0.canEvaluatePolicy_error(policy) }.map_err(|error| LAError(error.code()))
+    }) else {
+        return Err(TouchId::Unavailable);
+    };
+
     unsafe {
-        context
-            .0
-            .setLocalizedFallbackTitle(Some(&NSString::from_str("")));
+        // keep biometrics and Apple Watch prompts free of a password button;
+        // password is used only when those policies are unavailable or locked out
+        if policy != LAPolicy::DeviceOwnerAuthentication {
+            context
+                .0
+                .setLocalizedFallbackTitle(Some(&NSString::from_str("")));
+        }
         context
             .0
             .setLocalizedCancelTitle(Some(&NSString::from_str(cancel)));
     }
-    if let Err(error) = unsafe { context.0.canEvaluatePolicy_error(policy) } {
-        tracing::info!(code = error.code(), "Touch ID is not available");
-
-        return Err(TouchId::Unavailable);
+    if policy == LAPolicy::DeviceOwnerAuthentication {
+        tracing::info!("Touch ID and Apple Watch are unavailable; falling back to macOS password");
     }
 
     let (sender, receiver) = oneshot::channel::<Reply>();
@@ -227,10 +299,10 @@ fn evaluate(reason: &str, cancel: &str) -> Result<(Context, oneshot::Receiver<Re
             .evaluatePolicy_localizedReason_reply(policy, &reason, &reply);
     }
 
-    Ok((context, receiver))
+    Ok((index, policy, context, receiver))
 }
 
-/// What a finished evaluation means; only a matched fingerprint approves
+/// What a finished evaluation means; only a successful authentication approves
 fn answer_for(reply: Reply) -> TouchId {
     match reply {
         Ok(()) => TouchId::Approved,
@@ -255,18 +327,33 @@ impl Mac for MacOs {
 
     fn touch_id<'a>(&'a self, reason: &'a str, cancel: &'a str) -> BoxFuture<'a, TouchId> {
         Box::pin(async move {
-            let turn = self.prompts.turn().await;
-            let (context, reply) = match evaluate(reason, cancel) {
-                Ok(started) => started,
-                Err(answer) => return answer,
-            };
-            let mut showing = Showing {
-                context,
-                reply: Some(reply),
-                turn: Some(turn),
-            };
-
-            answer_for(showing.answer().await)
+            let mut turn = Some(self.prompts.turn().await);
+            let mut start = 0;
+            loop {
+                let (index, policy, context, reply) = match evaluate_from(start, reason, cancel) {
+                    Ok(started) => started,
+                    Err(answer) => return answer,
+                };
+                let mut showing = Showing {
+                    context,
+                    reply: Some(reply),
+                    turn: turn.take(),
+                };
+                let reply = showing.answer().await;
+                match reply {
+                    Err(error) if index + 1 < POLICIES.len() && can_fallback(error) => {
+                        tracing::info!(
+                            policy = policy_name(policy),
+                            code = error.0,
+                            "macOS authentication prompt failed; trying fallback policy"
+                        );
+                        turn = showing.turn.take();
+                        drop(showing);
+                        start = index + 1;
+                    }
+                    other => return answer_for(other),
+                }
+            }
         })
     }
 
@@ -347,9 +434,11 @@ async fn blocking<T: Send + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use objc2_local_authentication::LAError;
+    use objc2_local_authentication::{LAError, LAPolicy};
 
-    use super::{PROMPT_GAP, PromptQueue, TouchId, answer_for, hold_until_gone};
+    use super::{
+        PROMPT_GAP, PromptQueue, TouchId, answer_for, can_fallback, hold_until_gone, pick_policy,
+    };
 
     #[test]
     fn only_a_matched_fingerprint_approves() {
@@ -373,6 +462,100 @@ mod tests {
         for error in failures {
             assert_ne!(answer_for(Err(error)), TouchId::Approved, "{error:?}");
         }
+    }
+
+    #[test]
+    fn policy_prefers_biometrics_then_watch_then_password() {
+        // normal case: Touch ID or Apple Watch is available
+        let picked = pick_policy(0, |policy| {
+            if policy == LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion {
+                Ok(())
+            } else {
+                Err(LAError::BiometryNotAvailable)
+            }
+        });
+        assert_eq!(
+            picked,
+            Ok((
+                0,
+                LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion
+            ))
+        );
+
+        // locked-out Touch ID with a nearby Watch picks Watch without password
+        let picked = pick_policy(0, |policy| match policy {
+            LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion => {
+                Err(LAError::BiometryLockout)
+            }
+            LAPolicy::DeviceOwnerAuthenticationWithCompanion => Ok(()),
+            _ => Err(LAError::BiometryNotAvailable),
+        });
+        assert_eq!(
+            picked,
+            Ok((1, LAPolicy::DeviceOwnerAuthenticationWithCompanion))
+        );
+
+        // locked-out Touch ID with no Watch falls back to macOS password
+        let picked = pick_policy(0, |policy| match policy {
+            LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion => {
+                Err(LAError::BiometryLockout)
+            }
+            LAPolicy::DeviceOwnerAuthenticationWithCompanion => Err(LAError::CompanionNotAvailable),
+            LAPolicy::DeviceOwnerAuthentication => Ok(()),
+            _ => Err(LAError::BiometryNotAvailable),
+        });
+        assert_eq!(picked, Ok((2, LAPolicy::DeviceOwnerAuthentication)));
+
+        // missing or disconnected Touch ID keyboard falls back to macOS password
+        for error in [
+            LAError::BiometryNotAvailable,
+            LAError::BiometryNotEnrolled,
+            LAError::BiometryNotPaired,
+            LAError::BiometryDisconnected,
+        ] {
+            let picked = pick_policy(0, |policy| match policy {
+                LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion => Err(error),
+                LAPolicy::DeviceOwnerAuthenticationWithCompanion => {
+                    Err(LAError::CompanionNotAvailable)
+                }
+                LAPolicy::DeviceOwnerAuthentication => Ok(()),
+                _ => Err(error),
+            });
+            assert_eq!(
+                picked,
+                Ok((2, LAPolicy::DeviceOwnerAuthentication)),
+                "{error:?}"
+            );
+        }
+
+        // non-interactive session stops without probing password
+        let mut probed = Vec::new();
+        let picked = pick_policy(0, |policy| {
+            probed.push(policy);
+            Err(LAError::NotInteractive)
+        });
+        assert_eq!(picked, Err(LAError::NotInteractive));
+        assert_eq!(
+            probed,
+            vec![LAPolicy::DeviceOwnerAuthenticationWithBiometricsOrCompanion]
+        );
+    }
+
+    #[test]
+    fn fallback_skips_user_and_system_cancellations() {
+        assert!(can_fallback(LAError::AuthenticationFailed));
+        assert!(can_fallback(LAError::BiometryLockout));
+        assert!(can_fallback(LAError::BiometryNotAvailable));
+        assert!(can_fallback(LAError::BiometryNotPaired));
+        assert!(can_fallback(LAError::BiometryDisconnected));
+        assert!(can_fallback(LAError::CompanionNotAvailable));
+
+        assert!(!can_fallback(LAError::UserCancel));
+        assert!(!can_fallback(LAError::UserFallback));
+        assert!(!can_fallback(LAError::SystemCancel));
+        assert!(!can_fallback(LAError::AppCancel));
+        assert!(!can_fallback(LAError::NotInteractive));
+        assert!(!can_fallback(LAError::PasscodeNotSet));
     }
 
     #[tokio::test]

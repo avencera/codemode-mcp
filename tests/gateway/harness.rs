@@ -788,10 +788,21 @@ impl Harness {
     /// A CLI config that talks to this daemon
     pub fn cli_config(&self) -> Result<PathBuf, Box<dyn Error>> {
         let config = self.state_dir.join("cli.toml");
+        let hub = self
+            .app
+            .gateway()
+            .hub()
+            .map(|hub| {
+                format!(
+                    "\n[hub]\nhost = \"{}\"\n",
+                    hub.base().trim_start_matches("http://")
+                )
+            })
+            .unwrap_or_default();
         std::fs::write(
             &config,
             format!(
-                "admin_listen = \"{admin}\"\nstate_dir = \"{state}\"\n",
+                "admin_listen = \"{admin}\"\nstate_dir = \"{state}\"\n{hub}",
                 admin = self.admin_base().trim_start_matches("http://"),
                 state = self.state_dir.display(),
             ),

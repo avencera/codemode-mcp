@@ -120,8 +120,12 @@ the thread title and reason the agent passed to `execute`; those two are the age
   Locking the screen or walking away (no input for 5 minutes) sends it to the phone within a couple of seconds.
 
 Passkey enrollment and removal requests never offer Touch ID: they show a Mac notification and notify the
-phone at once. On a Mac without Touch ID the prompt is replaced by a notification that opens the page, which
-needs `terminal-notifier` (`brew install terminal-notifier`); allow its notifications the first time macOS asks.
+phone at once. Normal Mac prompts ask for Touch ID or Apple Watch (without a password button); when Touch ID
+is locked out or unavailable (such as a Mac without a Touch ID keyboard or a MacBook in clamshell mode) and
+no Apple Watch is nearby, macOS falls back to your Mac password, which also clears Touch ID lockout. When
+`notify.mac.touch_id = false` (or macOS authentication is unavailable), the prompt is replaced by a
+notification that opens the page, which needs `terminal-notifier` (`brew install terminal-notifier`); allow
+its notifications the first time macOS asks.
 On the phone nothing changes: the page shows everything, and you choose and confirm with the passkey.
 
 ```toml
@@ -1416,7 +1420,7 @@ The "Type strictness" section ends with a verdict line:
 - A Zoho (or other key-in-the-URL) server answers HTTP 400 or shows `configuration` with "is a whole URL": the
   value read for the key is the item's whole URL, usually pasted or AutoFilled on the phone, where AutoFill fills
   the item's password. The daemon drops it and asks again on the next attempt; paste only the key field.
-- Requests go to the phone while you are at the Mac: the log says why (`Touch ID is not available`,
+- Requests go to the phone while you are at the Mac: the log says why (`macOS authentication policy is not available`,
   `Mac notification failed`). The daemon must run as a LaunchAgent in your login session to see the screen.
 - Monty worker not found: `service install` again, or set `worker_path`.
 - A spoke has only its own servers: its log says why. "waiting for the owner to trust this spoke" means the
