@@ -9,6 +9,7 @@ use std::{
 
 use companion_wire::mobile::SealKey;
 use iroh::{EndpointId, RelayUrl};
+use iroh_relay::QadHost;
 use serde::Deserialize;
 
 use crate::{
@@ -759,6 +760,10 @@ pub struct PrivateRelayConfig {
     /// File holding the bearer token on one line (mode 0600), read when the
     /// daemon or companion starts; replace it and restart to rotate
     pub token_file: PathBuf,
+    /// The server a companion runs QUIC address discovery (QAD) against for
+    /// the relay, which cannot serve QAD itself; n0's NA east relay when
+    /// unset. A domain or an IP address, checked when the config loads
+    pub qad_host: Option<QadHost>,
 }
 
 impl PrivateRelayConfig {

@@ -7,6 +7,10 @@
 //! gateway is also dialed by phones and by Macs joining with an invite,
 //! neither of which holds the token, so it keeps its home on n0's relays and
 //! uses the private one only to reach companions homed there
+//!
+//! The private relay serves no QUIC address discovery (QAD), so a companion
+//! borrows another server's for it, which keeps the relay home and still
+//! tells the companion its public address
 
 use std::{fmt, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration};
 
@@ -16,6 +20,7 @@ use iroh::{
     Endpoint, NetReportConfig, RelayConfig, RelayMap, RelayMode, RelayUrl, Watcher as _,
     endpoint::{Builder, presets},
 };
+use iroh_relay::{QadHost, RelayQuicConfig};
 use tokio::time::Instant;
 
 use super::Role;
@@ -104,11 +109,27 @@ pub enum RelayTokenError {
     },
 }
 
-/// A private relay and the token it admits this Mac with
+/// The QAD host a private relay borrows when `[relay]` names none: n0's NA
+/// east relay, whose QAD endpoint answers any client, as it does for every
+/// stock iroh endpoint
+#[expect(
+    clippy::expect_used,
+    reason = "a constant domain name always parses, and QadHost has no infallible constructor"
+)]
+pub fn default_qad_host() -> QadHost {
+    iroh::defaults::prod::NA_EAST_RELAY_HOSTNAME
+        .trim_end_matches('.')
+        .parse()
+        .expect("n0's relay hostname is a domain name")
+}
+
+/// A private relay, the token it admits this Mac with, and the server that
+/// answers QUIC address discovery for it
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateRelay {
     url: RelayUrl,
     token: RelayToken,
+    qad_host: QadHost,
 }
 
 impl PrivateRelay {
@@ -132,6 +153,7 @@ impl PrivateRelay {
         Ok(Self {
             url: config.url.clone(),
             token,
+            qad_host: config.qad_host.clone().unwrap_or_else(default_qad_host),
         })
     }
 
@@ -140,26 +162,38 @@ impl PrivateRelay {
         &self.url
     }
 
-    /// n0's production relays and this one, with its token and without QUIC
-    /// address discovery, which it does not serve; n0's stay the fallback
-    /// when this one is down, and keep QUIC address discovery only where
-    /// `use_` says
+    /// The server that answers QUIC address discovery for this relay
+    pub fn qad_host(&self) -> &QadHost {
+        &self.qad_host
+    }
+
+    /// n0's production relays and this one with its token; n0's stay the
+    /// fallback when this one is down. Which entry runs QUIC address
+    /// discovery (QAD) depends on `use_`: for [`RelayUse::Home`] only this
+    /// one, borrowing its QAD host, and for [`RelayUse::DialOnly`] only
+    /// n0's, as `presets::N0` has them
     ///
-    /// iroh's `RelayConfig` prints its token in `Debug`, and so does an
-    /// `Endpoint` built from this map: never format either, nor derive
-    /// `Debug` on a type that holds one
+    /// The map has at most 5 entries, since stock iroh probes QAD on only
+    /// the first 5 URLs in order. iroh's `RelayConfig` prints its token in
+    /// `Debug`, and so does an `Endpoint` built from this map: never format
+    /// either, nor derive `Debug` on a type that holds one
     pub fn relay_map(&self, use_: RelayUse) -> RelayMap {
         let n0 = iroh::defaults::prod::default_relay_map();
-        let map = match use_ {
-            RelayUse::DialOnly => n0,
-            RelayUse::Home => n0
-                .urls::<Vec<_>>()
-                .into_iter()
-                .map(|url| RelayConfig::new(url, None))
-                .collect(),
+        let (map, quic) = match use_ {
+            RelayUse::DialOnly => (n0, None),
+            // one QAD entry per host, or a NAT whose mapping varies by
+            // destination reads as one that doesn't, and none on the QAD
+            // host's own entry, which would tie this one's latency
+            RelayUse::Home => (
+                n0.urls::<Vec<_>>()
+                    .into_iter()
+                    .map(|url| RelayConfig::new(url, None))
+                    .collect(),
+                Some(RelayQuicConfig::default().with_host(self.qad_host.clone())),
+            ),
         };
         let private =
-            RelayConfig::new(self.url.clone(), None).with_auth_token(self.token.0.clone());
+            RelayConfig::new(self.url.clone(), quic).with_auth_token(self.token.0.clone());
         map.insert(self.url.clone(), Arc::new(private));
 
         map
@@ -251,21 +285,19 @@ impl Relays {
 /// How an endpoint that holds the token uses the private relay, decided by
 /// who dials it
 ///
-/// iroh keeps one home relay per endpoint, picked by latency. HTTPS probes,
-/// the only way to time a relay without QUIC address discovery (QAD), run
-/// in full net reports and after a report that timed nothing; the reports
-/// that time QAD relays time only those and move the home to one of them.
-/// So an endpoint can home on the private relay only when no relay in its
-/// map has QAD
+/// iroh keeps one home relay per endpoint, picked by latency. Full net
+/// reports, every 5 minutes, time every relay over HTTPS; the reports
+/// between them time only relays with QUIC address discovery (QAD) and move
+/// the home to one of them. So the relays with QAD decide the home
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayUse {
-    /// May make the private relay its home, for an endpoint only token
-    /// holders dial: QAD is off for every relay, so all are timed over HTTPS
-    /// alike and the private relay is home whenever it is the fastest, and
-    /// stays home until another is clearly faster. The endpoint no longer
-    /// learns its
-    /// public address from relays, so holepunching leans on its local and
-    /// tailnet addresses and the addresses peers observe on a connection
+    /// Homes on the private relay, for an endpoint only token holders dial:
+    /// the private relay is the only entry with QAD, run against its
+    /// borrowed QAD host, so the reports between full ones time it alone and
+    /// keep it home, and the endpoint still learns its public address. Each
+    /// report also asks the private relay's own `/ping` over HTTPS and drops
+    /// the borrowed latency when it does not answer, so a relay that is down
+    /// loses the home to one of n0's within about a minute
     Home,
     /// Dials through the private relay but never homes there, for an
     /// endpoint that peers without the token dial: n0's relays keep QAD and
@@ -284,7 +316,10 @@ impl RelayUse {
         }
     }
 
-    /// The net report settings that keep the home where this use wants it
+    /// The net report settings that keep the home where this use wants it:
+    /// a home endpoint needs HTTPS probes to confirm that the private relay
+    /// is up, and without them it would keep a dead relay home on the QAD
+    /// host's latency alone
     fn net_report(self) -> NetReportConfig {
         let mut report = NetReportConfig::default();
         report.https_probes = self == Self::Home;
@@ -406,30 +441,52 @@ async fn drop_when_refused(endpoint: Endpoint, relay: Arc<PrivateRelay>) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
     use iroh::SecretKey;
 
     use super::*;
+    use crate::config::PrivateRelayConfig;
 
     const TOKEN: &str = "test-relay-token-4f1c9a";
 
+    /// A relay on loopback, and the switch that takes it down
+    struct FakeRelay {
+        relay: PrivateRelay,
+        /// The `Authorization` headers its relay path was sent
+        seen: Arc<Mutex<Vec<String>>>,
+        /// While false, `/ping` answers 503, as a relay that is down
+        up: Arc<AtomicBool>,
+    }
+
     /// A relay on loopback that answers its probes after `ping_delay` and
     /// `relay_status` to every request for its relay path, keeping the
-    /// `Authorization` headers it was sent
+    /// `Authorization` headers it was sent; it borrows n0's QAD host
     async fn fake_relay(
         relay_status: StatusCode,
         ping_delay: Duration,
-    ) -> Result<(PrivateRelay, Arc<Mutex<Vec<String>>>), Box<dyn std::error::Error>> {
+    ) -> Result<FakeRelay, Box<dyn std::error::Error>> {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&seen);
+        let up = Arc::new(AtomicBool::new(true));
+        let answering = Arc::clone(&up);
         let app = Router::new()
             .route(
                 "/ping",
-                get(move || async move {
-                    tokio::time::sleep(ping_delay).await;
-                    StatusCode::OK
+                get(move || {
+                    let answering = Arc::clone(&answering);
+                    async move {
+                        tokio::time::sleep(ping_delay).await;
+                        if answering.load(Ordering::SeqCst) {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        }
+                    }
                 }),
             )
             .route("/generate_204", get(|| async { StatusCode::NO_CONTENT }))
@@ -456,9 +513,33 @@ mod tests {
         let relay = PrivateRelay {
             url: format!("http://{addr}").parse()?,
             token: RelayToken(TOKEN.to_owned()),
+            qad_host: default_qad_host(),
         };
 
-        Ok((relay, seen))
+        Ok(FakeRelay { relay, seen, up })
+    }
+
+    /// The URL of the relay `endpoint` is homed on, if any
+    fn home(endpoint: &Endpoint) -> Option<RelayUrl> {
+        endpoint
+            .home_relay_status()
+            .get()
+            .first()
+            .map(|status| status.url().clone())
+    }
+
+    /// Polls `check` every half second until it holds, for up to `limit`;
+    /// whether it held
+    async fn eventually(limit: Duration, mut check: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if check() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        check()
     }
 
     /// A relay that refuses the token is dropped once the endpoint has made
@@ -467,13 +548,19 @@ mod tests {
     #[tokio::test]
     async fn a_home_relay_that_refuses_the_token_is_dropped()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (relay, seen) = fake_relay(StatusCode::UNAUTHORIZED, Duration::ZERO).await?;
+        let FakeRelay { relay, seen, .. } =
+            fake_relay(StatusCode::UNAUTHORIZED, Duration::ZERO).await?;
         let relay = Arc::new(relay);
         // slower to answer its probe, so the refusing relay is home first
-        let (fallback, _) =
-            fake_relay(StatusCode::UPGRADE_REQUIRED, Duration::from_millis(300)).await?;
+        let fallback = fake_relay(StatusCode::UPGRADE_REQUIRED, Duration::from_millis(300))
+            .await?
+            .relay;
+        // shaped as a home endpoint's map: the private relay borrows a QAD
+        // host, here one that never answers so the test needs no network,
+        // and the fallback has no QAD
+        let qad = RelayQuicConfig::default().with_host("qad.invalid".parse()?);
         let map: RelayMap = [
-            RelayConfig::new(relay.url.clone(), None).with_auth_token(TOKEN),
+            RelayConfig::new(relay.url.clone(), Some(qad)).with_auth_token(TOKEN),
             RelayConfig::new(fallback.url.clone(), None),
         ]
         .into_iter()
@@ -498,23 +585,126 @@ mod tests {
         // iroh's own dial and the admission check both carried the token
         assert!(seen.len() >= 2, "{seen:?}");
         assert!(seen.iter().all(|auth| auth == &format!("Bearer {TOKEN}")));
-        // the relay left is timed over HTTPS alone, as every relay of a
-        // companion is, and taken as the new home
-        let mut statuses = endpoint.home_relay_status();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !statuses
+        // the relay left is timed over HTTPS and taken as the new home
+        let moved = eventually(Duration::from_secs(30), || {
+            home(&endpoint).as_ref() == Some(fallback.url())
+        })
+        .await;
+        assert!(moved, "home is {:?}", home(&endpoint));
+        endpoint.close().await;
+
+        Ok(())
+    }
+
+    /// The private relay of a home endpoint stays home past several reports
+    /// between full ones on its borrowed QAD alone, while n0's relays answer
+    /// no QAD, and the endpoint learns its public address from the QAD host.
+    /// Once the relay stops answering, the home moves to n0, and back when
+    /// it answers again. Needs n0's production relays
+    #[tokio::test]
+    #[ignore = "needs n0's production relays"]
+    async fn a_borrowed_qad_host_keeps_the_relay_home_until_it_goes_down()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let FakeRelay { relay, up, .. } =
+            fake_relay(StatusCode::UPGRADE_REQUIRED, Duration::ZERO).await?;
+        let reach = Reach::Discovery(Relays::Private(Arc::new(relay.clone())));
+        let endpoint = reach
+            .builder(Role::Companion)
+            .secret_key(SecretKey::generate())
+            .crypto_provider(endpoint_crypto())
+            .bind()
+            .await?;
+        let n0 = iroh::defaults::prod::default_relay_map();
+
+        let homed = eventually(Duration::from_secs(30), || {
+            home(&endpoint).as_ref() == Some(relay.url())
+        })
+        .await;
+        assert!(homed, "home is {:?}", home(&endpoint));
+        // past the first report between full ones, about 20 s in
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            assert_eq!(home(&endpoint).as_ref(), Some(relay.url()));
+            let report = endpoint.net_report().get();
+            let global = report.and_then(|report| report.global_v4);
+            assert!(global.is_some(), "no public address");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+
+        up.store(false, Ordering::SeqCst);
+        let down = Instant::now();
+        let failed_over = eventually(Duration::from_secs(90), || {
+            home(&endpoint).is_some_and(|url| n0.contains(&url))
+        })
+        .await;
+        assert!(failed_over, "home is {:?}", home(&endpoint));
+        eprintln!(
+            "home moved to n0 {:?} after the relay went down",
+            down.elapsed()
+        );
+
+        up.store(true, Ordering::SeqCst);
+        let restored = Instant::now();
+        let back = eventually(Duration::from_secs(90), || {
+            home(&endpoint).as_ref() == Some(relay.url())
+        })
+        .await;
+        assert!(back, "home is {:?}", home(&endpoint));
+        eprintln!(
+            "home came back {:?} after the relay answered",
+            restored.elapsed()
+        );
+        endpoint.close().await;
+
+        Ok(())
+    }
+
+    /// A companion endpoint with the production relay's real token stays
+    /// homed and connected there for 30 s, past the first report between
+    /// full ones, and learns its public address from the borrowed QAD host.
+    /// Run with `CODEMODE_LIVE_RELAY_TOKEN_FILE` naming a mode 0600 token
+    /// file, and `CODEMODE_LIVE_RELAY_URL` for a relay other than
+    /// `https://relay.avencera.com`
+    #[tokio::test]
+    #[ignore = "needs the production relay and its token"]
+    async fn the_production_relay_stays_home_with_a_public_address()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let token_file = std::env::var("CODEMODE_LIVE_RELAY_TOKEN_FILE")?;
+        let url = std::env::var("CODEMODE_LIVE_RELAY_URL")
+            .unwrap_or_else(|_| "https://relay.avencera.com".to_owned());
+        let relay = PrivateRelay::load(&PrivateRelayConfig {
+            url: url.parse()?,
+            token_file: token_file.into(),
+            qad_host: None,
+        })?;
+        let reach = Reach::Discovery(Relays::Private(Arc::new(relay.clone())));
+        let endpoint = reach
+            .builder(Role::Companion)
+            .secret_key(SecretKey::generate())
+            .crypto_provider(endpoint_crypto())
+            .bind()
+            .await?;
+
+        let connected = |endpoint: &Endpoint| {
+            endpoint
+                .home_relay_status()
                 .get()
                 .iter()
-                .any(|status| status.url() == fallback.url())
-            {
-                if statuses.updated().await.is_err() {
-                    break;
-                }
-            }
-        })
-        .await?;
-        let homes: Vec<_> = statuses.get().iter().map(|s| s.url().clone()).collect();
-        assert_eq!(homes, vec![fallback.url().clone()]);
+                .any(|status| status.url() == relay.url() && status.is_connected())
+        };
+        assert!(
+            eventually(Duration::from_secs(30), || connected(&endpoint)).await,
+            "home is {:?}",
+            home(&endpoint)
+        );
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            assert!(connected(&endpoint), "home is {:?}", home(&endpoint));
+            let report = endpoint.net_report().get();
+            let global = report.and_then(|report| report.global_v4);
+            assert!(global.is_some(), "no public address");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
         endpoint.close().await;
 
         Ok(())
@@ -541,10 +731,14 @@ mod tests {
     /// one does without the WebSocket upgrade, counts as admitting it
     #[tokio::test]
     async fn a_relay_that_takes_the_token_admits_it() -> Result<(), Box<dyn std::error::Error>> {
-        let (relay, _) = fake_relay(StatusCode::UPGRADE_REQUIRED, Duration::ZERO).await?;
+        let relay = fake_relay(StatusCode::UPGRADE_REQUIRED, Duration::ZERO)
+            .await?
+            .relay;
         assert_eq!(relay.admission().await, Admission::Admitted);
 
-        let (relay, _) = fake_relay(StatusCode::FORBIDDEN, Duration::ZERO).await?;
+        let relay = fake_relay(StatusCode::FORBIDDEN, Duration::ZERO)
+            .await?
+            .relay;
         assert_eq!(relay.admission().await, Admission::Refused(403));
 
         Ok(())

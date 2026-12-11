@@ -28,6 +28,8 @@ http = "1.5.0"
 # no portmapper (it opens router ports) and no metrics; rustls already uses
 # aws-lc-rs, so iroh does too
 iroh = { version = "1.5.0", default-features = false, features = ["tls-aws-lc-rs", "fast-apple-datapath"] }
+# the QAD host type of a relay map entry, which iroh does not re-export
+iroh-relay = { version = "1.5.0", default-features = false }
 jiff = "0.2.38"
 # seals the secrets a stopping daemon hands to the next one; in the tree
 # already through rustls, and the fake APNs server's test key uses it too
@@ -176,6 +178,8 @@ objc2-local-authentication = { version = "0.3.2", default-features = false, feat
 ] }
 
 [dev-dependencies]
+# the live relay tests read the public address from the endpoint's net report
+iroh = { version = "1.5.0", default-features = false, features = ["unstable-net-report"] }
 tower = { version = "0.5.3", features = ["util"] }
 webauthn-authenticator-rs = { version = "=0.6.1-dev", features = ["softpasskey"] }
 
@@ -199,3 +203,13 @@ path = "tests/fixtures/fake_eventkit.rs"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# iroh 1.5 with a QAD host for a relay map entry (avencera/iroh#1), so the
+# private relay, which cannot serve QUIC address discovery, borrows n0's and
+# stays home. iroh-base and iroh-dns come from the same tree, or the git iroh
+# and the crates.io ones would be two copies of every key type
+[patch.crates-io]
+iroh = { git = "https://github.com/avencera/iroh", rev = "37b57a22130cd91fdbce92db95c80d306179889d" }
+iroh-base = { git = "https://github.com/avencera/iroh", rev = "37b57a22130cd91fdbce92db95c80d306179889d" }
+iroh-dns = { git = "https://github.com/avencera/iroh", rev = "37b57a22130cd91fdbce92db95c80d306179889d" }
+iroh-relay = { git = "https://github.com/avencera/iroh", rev = "37b57a22130cd91fdbce92db95c80d306179889d" }

@@ -59,21 +59,38 @@ fn a_token_file_adds_the_private_relay_beside_n0s_production_relays() -> Result<
         return Err(format!("expected the private relay, got {relays:?}").into());
     };
     assert_eq!(relay.url().as_str(), "https://relay.example.com/");
+    // n0's NA east relay answers QAD for it unless the config names a host
+    assert_eq!(relay.qad_host().to_string(), "use1-1.relay.n0.iroh.link");
     let n0 = iroh::defaults::prod::default_relay_map();
     for use_ in [RelayUse::Home, RelayUse::DialOnly] {
         let map = relay.relay_map(use_);
         assert_eq!(map.len(), n0.len() + 1, "{use_:?}");
+        // stock iroh probes QAD on only the first 5 entries
+        assert!(map.len() <= 5, "{use_:?} has {} entries", map.len());
         let private = map
             .get(relay.url())
             .ok_or("the private relay is not in the map")?;
         assert_eq!(private.auth_token.as_deref(), Some(TOKEN), "{use_:?}");
-        // the relay serves no QUIC address discovery, so none is tried there
-        assert_eq!(private.quic, None, "{use_:?}");
+        match use_ {
+            // QAD on the default port of the borrowed host, never the relay's
+            RelayUse::Home => {
+                let quic = private
+                    .quic
+                    .as_ref()
+                    .ok_or("the private relay has no QAD")?;
+                assert_eq!(quic.port, 7842);
+                assert_eq!(quic.host.as_ref(), Some(relay.qad_host()));
+                assert!(private.borrows_qad());
+            }
+            // never timed, so never home
+            RelayUse::DialOnly => assert_eq!(private.quic, None),
+        }
         for url in n0.urls::<Vec<_>>() {
             let entry = map.get(&url).ok_or(format!("{url} is not in the map"))?;
             assert_eq!(entry.auth_token, None, "{url} was given the token");
             match use_ {
-                // no relay is timed between full reports, so the home stays
+                // the private relay is the only one timed between full
+                // reports, so it stays home
                 RelayUse::Home => assert_eq!(entry.quic, None, "{url} kept QAD"),
                 // n0's exactly as `presets::N0` has them
                 RelayUse::DialOnly => {
@@ -90,6 +107,34 @@ fn a_token_file_adds_the_private_relay_beside_n0s_production_relays() -> Result<
     // discovery off means known addresses only, private relay or not
     assert_eq!(Reach::new(false, relays.clone()), Reach::Direct);
     assert_eq!(Reach::new(true, relays.clone()), Reach::Discovery(relays));
+
+    Ok(())
+}
+
+#[test]
+fn the_qad_host_is_a_domain_or_an_ip_address() -> Result<(), Box<dyn Error>> {
+    let path = token_file(TOKEN, 0o600)?;
+    let section = |qad_host: &str| {
+        format!(
+            "[relay]\nurl = \"https://relay.example.com\"\ntoken_file = \"{}\"\nqad_host = \"{qad_host}\"\n",
+            path.display()
+        )
+    };
+
+    for host in ["qad.example.com", "192.0.2.10", "[2001:db8::10]"] {
+        let config = Config::parse(&section(host), Path::new("test.toml"))?;
+        let relay = PrivateRelay::load(config.relay.as_ref().ok_or("no relay section")?)?;
+        assert_eq!(relay.qad_host().to_string(), host);
+        let map = relay.relay_map(RelayUse::Home);
+        let private = map.get(relay.url()).ok_or("no private relay")?;
+        let borrowed = private.quic.as_ref().and_then(|quic| quic.host.as_ref());
+        assert_eq!(borrowed.map(ToString::to_string).as_deref(), Some(host));
+    }
+    let error = Config::parse(&section("bad host"), Path::new("test.toml"))
+        .err()
+        .ok_or("a host with a space was accepted")?
+        .to_string();
+    assert!(error.contains("qad_host"), "{error}");
 
     Ok(())
 }

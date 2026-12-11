@@ -853,36 +853,46 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   rustls's `prefer-post-quantum`, which leads with the hybrid, and n0's relays abort the QUIC address
   discovery (QAD) handshake of such a ClientHello, so an endpoint never learned its public address and a
   gateway timing relays over QAD alone had no home relay
-- Private relay (`src/companion/relay.rs`): `[relay]` (`url`, `token_file`) is parsed at startup into `Relays`,
-  `N0` (exactly `presets::N0`) or `Private` (a `PrivateRelay` that always carries its `RelayToken`, whose
-  `Debug` is redacted and which has no `Display` or `Serialize`). A token file that is missing, unreadable,
-  malformed or open to other users is logged and gives `N0`. `Reach` is `Direct` (discovery off, no relay) or
-  `Discovery(Relays)`; with `Private` the relay map is n0's production relays plus the private one with
-  `quic: None` and the token, shaped by `RelayUse`, which the role decides (`RelayUse::of`). iroh 1.5 keeps one
-  home relay per endpoint, chosen by latency, and a peer can use a token only for relays in its own map, so the
+- Private relay (`src/companion/relay.rs`): `[relay]` (`url`, `token_file`, optional `qad_host`) is parsed at
+  startup into `Relays`, `N0` (exactly `presets::N0`) or `Private` (a `PrivateRelay` that always carries its
+  `RelayToken`, whose `Debug` is redacted and which has no `Display` or `Serialize`, and its `QadHost`, the
+  config's or `default_qad_host`, n0's NA east relay). `qad_host` is parsed as a `QadHost` when the config loads,
+  so a bad host fails there. A token file that is missing, unreadable, malformed or open to other users is logged
+  and gives `N0`. `Reach` is `Direct` (discovery off, no relay) or `Discovery(Relays)`; with `Private` the relay
+  map is n0's production relays plus the private one with the token, shaped by `RelayUse`, which the role
+  decides (`RelayUse::of`). The map has 5 entries, the most stock iroh probes QAD on. iroh 1.5 keeps one home
+  relay per endpoint, chosen by latency, and a peer can use a token only for relays in its own map, so the
   private relay is a home only where every dialer holds the token: the companion endpoint (dialed only by its
-  gateway), `RelayUse::Home`. HTTPS probes, the only way to time a QAD-less relay, run in full net reports
-  (every 5 minutes) and after a report whose latencies are empty (`ProbePlan::with_last_report` plans none
-  otherwise), and an incremental report picks the home among the relays it timed, so `Home` turns QAD off for
-  n0's entries too: every relay is then timed over HTTPS alike, a report that times none keeps the current home
-  (`socket.rs` keeps `my_relay` when a report has no preferred relay), and the home moves only to a relay under
-  two thirds of the current one's latency (`add_report_history_and_set_preferred_relay`). So the private relay
-  becomes home by latency, not priority: when it is the first relay timed, or later when it is that much faster
-  than the current home, as the nearby Cloudflare edge usually is. The
-  gateway endpoint is dialed by phones and joining Macs, so it is `RelayUse::DialOnly`: n0's entries keep QAD
-  and HTTPS probes are off (`NetReportConfig::https_probes`), which leaves the private relay without a latency
-  and never home, while it can still dial companions homed there. The two are never combined: with both, no
-  relay would ever be timed and there would be no home.
+  gateway), `RelayUse::Home`. HTTPS probes run in full net reports (every 5 minutes) and after a report whose
+  latencies are empty, incremental reports time only QAD relays, and the home is picked among the relays a
+  report timed. The private relay, on Workers without UDP, serves no QAD, so `Home` gives it a borrowed QAD host
+  (`quic = { port = 7842, host = <qad_host> }`, from the `avencera/iroh` fork pinned in `[patch.crates-io]`,
+  `avencera/iroh#1`) and turns QAD off for n0's entries: incremental reports time the private relay alone, on
+  the QAD host's round trip, so it stays home, and the QAD host tells the endpoint its public address. One QAD
+  entry also keeps two entries from reporting the same address, which would hide a NAT whose mapping varies by
+  destination, and keeps the QAD host's own entry from tying the private relay's latency. The fork runs an
+  HTTPS `/ping` against a borrowing relay in every report and drops its borrowed latency when the ping fails, so
+  a relay that is down loses the home to n0 within about a minute (the down report keeps the current home, the
+  next one probes every relay over HTTPS), and an incremental report moves it back once it answers. `Home`
+  keeps HTTPS probes on for that check; without them the fork counts the borrowed latency alone and a dead
+  relay would stay home. A full report can still hand the home to an n0 relay whose HTTPS latency is under two
+  thirds of the borrowed one, until the next incremental report. The gateway endpoint is dialed by phones and
+  joining Macs, so it is `RelayUse::DialOnly`: n0's entries keep QAD, the private relay has none, and HTTPS
+  probes are off (`NetReportConfig::https_probes`), which leaves the private relay without a latency and never
+  home, while it can still dial companions homed there.
   Spoke takeover endpoints and `join` always use `N0`; the phone has no way to receive a token, so it stays on
   n0. iroh reports a relay's refusal as `auth_denied_reason` only when it comes inside the relay handshake; a
   relay that answers 401 before the WebSocket upgrade still answers its HTTPS probe, so it can stay home and be
-  retried for as long as it stays the fastest or reports time no other relay (with stock iroh 1.5, a loopback relay answering 401 beside n0's production relays stayed
-  home for 2 minutes on one network and moved to n0 after about 20 seconds on another). So a companion endpoint
+  retried for as long as it stays the fastest. So a companion endpoint
   homed on the private relay watches `home_relay_status`: an `auth_denied_reason` (a denial inside the
   handshake, which may be the relay's access policy rather than the token) drops the relay at once, and any other failure makes it ask `GET /relay` with the token (at most once a minute),
   where 401 or 403 drops it too (`Endpoint::remove_relay`), which reruns the net report and moves its home to
   n0's. iroh's `RelayConfig`, and so an `Endpoint` built from the map, prints the token in `Debug`, so nothing
-  holding an endpoint derives `Debug` and none is ever formatted
+  holding an endpoint derives `Debug` and none is ever formatted. Two ignored tests check the map live:
+  `a_borrowed_qad_host_keeps_the_relay_home_until_it_goes_down` (a loopback relay borrowing n0's QAD host
+  stays home 30 s with a public address, loses the home to n0 when its `/ping` fails and gets it back) and
+  `the_production_relay_stays_home_with_a_public_address` (`CODEMODE_LIVE_RELAY_TOKEN_FILE`, optionally
+  `CODEMODE_LIVE_RELAY_URL`); run them with `cargo test --lib companion::relay -- --ignored`
 - Pairing (`src/companion/invite.rs`, `join.rs`): `companion invite` asks the daemon to open an invite (the
   invite routes also need the owner token, `admin.token`, mode 0600 in the state directory, since the loopback
   check admits every account on the Mac. The token never crosses the socket: `/admin/owner/challenge` answers a
