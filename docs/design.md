@@ -843,13 +843,14 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
 - Upstream connections and OAuth logins share one `Secrets` (the reader, its cache and the one `Companions`
   endpoint), so an OAuth `client_secret` reaches companions too, and `companion invite` lists its references
   with those in `headers` and `env`
-- Transport: iroh 1.5 (`tls-aws-lc-rs`, no portmapper), ALPN `codemode-mcp/companion/1`, one bidirectional
+- Transport: iroh 1.7 (`tls-aws-lc-rs`, no portmapper), ALPN `codemode-mcp/companion/1`, one bidirectional
   stream per request carrying typed JSON (`{"reference"}` → `{"value"}` or `{"error": {code, message}}`, codes
   `not_allowed`, `denied`, `read_failed`; creates and writes add their own), bodies capped at 64 KiB both ways (a larger value is refused as
   `read_failed`). Only the companion advertises the ALPN; the gateway dials it, and accepts only pairing, only
   while an invite is open. `discovery = true` uses n0's relays and DNS, publishing each endpoint's addresses
-  there; `false` dials only configured `addrs`. Every endpoint gets its own TLS provider (`endpoint_crypto`):
-  aws-lc-rs with X25519 as the first key share and X25519MLKEM768 last. Other crates' default features turn on
+  there; `false` dials only configured `addrs`. Every endpoint (including the phone's in `mobile/src/net.rs`)
+  gets its own TLS provider (`endpoint_crypto`): aws-lc-rs with X25519 as the first key share and
+  X25519MLKEM768 last. iroh 1.7's `tls-aws-lc-rs` feature and other crates' default features turn on
   rustls's `prefer-post-quantum`, which leads with the hybrid, and n0's relays abort the QUIC address
   discovery (QAD) handshake of such a ClientHello, so an endpoint never learned its public address and a
   gateway timing relays over QAD alone had no home relay
@@ -860,14 +861,14 @@ Goal: see whether agents use Code Mode well or get confused, and feed that back 
   so a bad host fails there. A token file that is missing, unreadable, malformed or open to other users is logged
   and gives `N0`. `Reach` is `Direct` (discovery off, no relay) or `Discovery(Relays)`; with `Private` the relay
   map is n0's production relays plus the private one with the token, shaped by `RelayUse`, which the role
-  decides (`RelayUse::of`). The map has 5 entries, the most stock iroh probes QAD on. iroh 1.5 keeps one home
+  decides (`RelayUse::of`). The map has 5 entries, the most stock iroh probes QAD on. iroh 1.7 keeps one home
   relay per endpoint, chosen by latency, and a peer can use a token only for relays in its own map, so the
   private relay is a home only where every dialer holds the token: the companion endpoint (dialed only by its
   gateway), `RelayUse::Home`. HTTPS probes run in full net reports (every 5 minutes) and after a report whose
   latencies are empty, incremental reports time only QAD relays, and the home is picked among the relays a
   report timed. The private relay, on Workers without UDP, serves no QAD, so `Home` gives it a borrowed QAD host
   (`quic = { port = 7842, host = <qad_host> }`, from the `avencera/iroh` fork pinned in `[patch.crates-io]`,
-  `avencera/iroh#1`) and turns QAD off for n0's entries: incremental reports time the private relay alone, on
+  `avencera/iroh#2`) and turns QAD off for n0's entries: incremental reports time the private relay alone, on
   the QAD host's round trip, so it stays home, and the QAD host tells the endpoint its public address. One QAD
   entry also keeps two entries from reporting the same address, which would hide a NAT whose mapping varies by
   destination, and keeps the QAD host's own entry from tying the private relay's latency. The fork runs an
