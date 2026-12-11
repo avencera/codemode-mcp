@@ -33,10 +33,11 @@ const ADMISSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// first key share and the post-quantum hybrid last, still offered
 ///
 /// rustls leads with X25519MLKEM768 when its `prefer-post-quantum` feature
-/// is on, as other crates' default features turn it on here, and n0's
-/// relays abort the QUIC address discovery handshake of such a ClientHello.
-/// An endpoint then never learns its public address, and one that times
-/// relays only over QAD, a gateway's, never gets a home relay
+/// is on, as iroh 1.7's `tls-aws-lc-rs` feature and other crates' default
+/// features turn it on here, and n0's relays abort the QUIC address
+/// discovery handshake of such a ClientHello. An endpoint then never learns
+/// its public address, and one that times relays only over QAD, a
+/// gateway's, never gets a home relay
 pub(super) fn endpoint_crypto() -> Arc<CryptoProvider> {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     // a stable sort keeps the classical groups' own order
