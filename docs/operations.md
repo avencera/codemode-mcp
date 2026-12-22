@@ -322,12 +322,20 @@ What a write does to each `op://vault/item/[section/]field`:
 - Names match without regard to case, or an item's id exactly. Every part must be ASCII letters, digits, spaces,
   `-`, `_` or `.`, as for `companion create`, so the reference reads back exactly what was written. Without a
   section, a field in any section matches; when several do, name the section.
-- An item title several items share, an item holding a passkey, every Login and Passkey item, and an item with an
-  attached file (including a Document) are refused, and nothing in the batch is written: every item is checked
-  before any is changed. `op item edit` overwrites a passkey when it edits through a template, and how `op` shows a
-  passkey in an item's JSON could not be confirmed, so Logins are refused whether or not one shows. Whether attached
-  files survive such an edit could not be confirmed either, so those items are refused too. Keep rotated tokens in
-  an API Credential or another non-Login item.
+- An item title several items share, an item holding a passkey, and every Login and Passkey item are refused, with
+  or without attached files, and nothing in the batch is written: every item is checked before any is changed.
+  `op item edit` overwrites a passkey when it edits through a template, and how `op` shows a passkey in an item's
+  JSON could not be confirmed, so Logins are refused whether or not one shows. Keep rotated tokens in an API
+  Credential or another non-Login item.
+- An item with attached files (a Document included) keeps them: only the fields you name change. 1Password does not
+  document what such an edit does to files, so `op` first works it out in a dry run, and the batch is refused when
+  the result would lose or change a file, another field, a section, the title, tags or websites, or lacks a field
+  you add. Once written, the item is read back and compared again; if something is missing, the command says so as
+  an unconfirmed write (exit 1), so check the item and its history in 1Password. Files are compared by id, name,
+  size and section, not by downloading them. This needs an `op` with `item edit --dry-run`.
+- An attached file cannot be written, replaced or renamed: a reference that names one, such as
+  `op://Private/Signing Cert/cert.p12`, is refused. `op` (2.43) ignores a new name for a file, and every way it has
+  to change one uploads it again under a new id. Do that in the 1Password app.
 - A batch that names one item two ways, such as by its title and by its id, or one field name of an item twice,
   even in different sections such as `Item/token` and `Item/OAuth/token`, is refused. Name a vault by its name, not
   its id.
@@ -363,6 +371,29 @@ phones. The next read asks 1Password again. A server already running keeps the o
 spoke, `op write` goes to the hub, which asks and writes as above and quotes the reason after the spoke's name, and
 the spoke forgets its own copies too. Other spokes keep theirs, even across an ordinary restart, which carries
 cached values over; run `codemode-mcp service restart --fresh` on them to drop those.
+
+### Adding to an item's notes
+
+`op write` replaces a field. To keep what is there and add to it, use `op append`; an item's built-in notes are its
+`notesPlain` field:
+
+```sh
+printf %s "Renewed on 2026-12-21" |
+  codemode-mcp op append "op://Agents/Signing Cert/notesPlain" --reason "note the renewal"
+```
+
+The text comes from stdin, minus one trailing newline, and may hold several lines. It goes on a new line below what
+the field holds; start it with an empty line to leave a gap. Only text fields can be appended to, and only on an
+item that exists. An item that has no notes yet gets them.
+
+Run it on the gateway Mac, with the item's vault in `[secrets] write_vaults`. Touch ID on that Mac approves it, in a
+prompt that names the reference and the reason but not the text. No companion Mac or phone is asked, since two Macs
+could each add the text, and a spoke refuses the command: run it on the hub.
+
+Everything else on the item is kept and checked as for `op write`, attached files included, and on an item with
+attached files the old text of the field is checked to be there too. Logins and Passkey items are refused the same
+way. A field that already ends with the text is left alone and the command says so, so an append whose answer was
+lost can be run again.
 
 ### Let agents write env files
 

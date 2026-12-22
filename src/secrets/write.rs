@@ -5,18 +5,27 @@
 //! `op://vault/item/[section/]field` targets, each with its text. On the Mac
 //! that runs `op`, every item is resolved and checked before anything is
 //! written, so an item that cannot be written safely (a title several items
-//! share, a passkey, an attached file) leaves the whole batch unwritten.
+//! share, a passkey) leaves the whole batch unwritten. An item with attached
+//! files goes through `op`'s own dry run first and is read back afterwards
+//! (see [`kept`]), so an edit that would lose one is not made.
 //! Each existing item is fetched as JSON, its fields set and the JSON piped
 //! back to `op item edit` on stdin; a missing item is created as
 //! `op item create` does for `companion create`. Values never reach `op`'s
 //! arguments, its environment, a file or a log, and neither does the rest of
 //! the item
 
-use std::collections::{BTreeSet, HashMap};
+mod kept;
+
+use std::{
+    collections::{BTreeSet, HashMap, hash_map::Entry},
+    sync::Arc,
+    time::Duration,
+};
 
 use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
+use self::kept::{Contents, Kept};
 use super::{CreateError, MAX_ITEM_VALUE_JSON_BYTES, OnePassword, is_item_name, is_reference};
 use crate::companion::{
     MAX_BODY_BYTES,
@@ -25,6 +34,9 @@ use crate::companion::{
         WrittenReference,
     },
 };
+
+/// Id and label of the notes every item has built in
+const NOTES_FIELD: &str = "notesPlain";
 
 /// Room left in a companion request for the reason and the JSON around the
 /// values
@@ -215,6 +227,22 @@ impl Writes {
             .collect()
     }
 
+    /// One [`FieldEdit`] per write, grouped by the item they name
+    fn edits(&self) -> Vec<Vec<FieldEdit<'_>>> {
+        self.by_item()
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|write| FieldEdit {
+                        target: &write.target,
+                        change: Change::Set(&write.value),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     /// The values, for redacting `op`'s error output
     fn values(&self) -> Vec<&str> {
         self.0.iter().map(|write| write.value.as_str()).collect()
@@ -241,6 +269,68 @@ impl Writes {
     }
 }
 
+/// Text a program adds to the end of what a text field, such as an item's
+/// notes, already holds
+#[derive(Clone)]
+pub struct Append {
+    target: WriteTarget,
+    text: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Append {
+    // the text stays out of logs
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("Append")
+            .field(&self.target.reference)
+            .finish()
+    }
+}
+
+impl Append {
+    /// The checked request to append `text` to the field `reference` names
+    pub fn parse(reference: &str, text: &str) -> Result<Self, String> {
+        let target = WriteTarget::parse(reference)?;
+        if text.trim().is_empty() {
+            return Err("the text to append is empty".to_owned());
+        }
+        if serde_json::to_string(text).map_or(usize::MAX, |escaped| escaped.len())
+            > MAX_ITEM_VALUE_JSON_BYTES
+        {
+            return Err(format!(
+                "the text to append is too long; it must stay under {} KiB",
+                MAX_ITEM_VALUE_JSON_BYTES / 1024
+            ));
+        }
+
+        Ok(Self {
+            target,
+            text: Zeroizing::new(text.to_owned()),
+        })
+    }
+
+    /// The field it appends to
+    pub fn target(&self) -> &WriteTarget {
+        &self.target
+    }
+}
+
+/// What an edit does to one field
+#[derive(Clone, Copy)]
+enum Change<'a> {
+    /// Replaces its value, adding the field, and its item, when missing
+    Set(&'a str),
+    /// Adds a line, or several, below its text
+    Append(&'a str),
+}
+
+/// One change to one field
+#[derive(Clone, Copy)]
+struct FieldEdit<'a> {
+    target: &'a WriteTarget,
+    change: Change<'a>,
+}
+
 /// Why a write did not finish; no message holds a value
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WriteError {
@@ -261,6 +351,9 @@ enum Planned {
         item: Value,
         secrets: Vec<String>,
         written: Vec<WrittenReference>,
+        /// What an item with attached files must still hold afterwards;
+        /// `None` when it has none
+        kept: Option<Box<Kept>>,
     },
     /// Pipe a new item to `op item create`
     Create {
@@ -268,6 +361,30 @@ enum Planned {
         item: Value,
         written: Vec<WrittenReference>,
     },
+}
+
+/// What `op item list` says is in one vault
+struct VaultItems {
+    items: Vec<Value>,
+    /// Ids of the archived ones
+    archived: BTreeSet<String>,
+}
+
+impl VaultItems {
+    /// Ids of the items titled `name` without regard to case, or whose id it
+    /// is
+    fn find(&self, name: &str) -> Vec<&str> {
+        self.items
+            .iter()
+            .filter(|item| {
+                item["id"].as_str() == Some(name)
+                    || item["title"]
+                        .as_str()
+                        .is_some_and(|found| found.trim().eq_ignore_ascii_case(name))
+            })
+            .filter_map(|item| item["id"].as_str())
+            .collect()
+    }
 }
 
 impl OnePassword {
@@ -278,71 +395,54 @@ impl OnePassword {
     /// nothing. Setting the same values again only adds an item history
     /// entry, so a write two Macs both run ends the same
     pub async fn write_local(&self, writes: &Writes) -> Result<Vec<WrittenReference>, WriteError> {
-        let values = writes.values();
-        let mut listed: HashMap<String, Vec<Value>> = HashMap::new();
+        let mut written = self.edit_local(writes.edits(), &writes.values()).await?;
+        // the answer follows the order the program gave
+        let order = writes.references();
+        written.sort_by_key(|done| {
+            order
+                .iter()
+                .position(|reference| *reference == done.reference)
+        });
+
+        Ok(written)
+    }
+
+    /// Makes `edits`, one group per item, once every item is resolved and
+    /// checked; `values` are kept out of errors
+    async fn edit_local(
+        &self,
+        edits: Vec<Vec<FieldEdit<'_>>>,
+        values: &[&str],
+    ) -> Result<Vec<WrittenReference>, WriteError> {
+        let mut listed: HashMap<String, VaultItems> = HashMap::new();
         // two spellings of one item, such as its title and its id, would
         // each edit a copy fetched before the other's edit and undo it
         let mut resolved: BTreeSet<String> = BTreeSet::new();
-        let mut archived: BTreeSet<String> = BTreeSet::new();
         let mut plans = Vec::new();
-        for group in writes.by_item() {
+        for group in edits {
             let Some(first) = group.first() else {
                 continue;
             };
             let (vault, title) = (&first.target.vault, &first.target.item);
             let vault_key = vault.to_ascii_lowercase();
-            if !listed.contains_key(&vault_key) {
-                // archived items are listed too, so a title an archived item
-                // shares is refused as ambiguous and an archived item's id is
-                // known; which are archived is told by the list without them
-                let mut lists = Vec::with_capacity(2);
-                for archive in [true, false] {
-                    let mut args = vec!["item", "list", "--vault", vault.as_str()];
-                    if archive {
-                        args.push("--include-archive");
-                    }
-                    args.extend(["--format", "json"]);
-                    let list = self
-                        .run("item list", &args, None, &values)
-                        .await
-                        .map_err(|error| WriteError::Failed(error.to_string()))?;
-                    let items: Vec<Value> = serde_json::from_slice(&list).map_err(|_| {
-                        WriteError::Failed("`op item list` did not answer a JSON list".to_owned())
-                    })?;
-                    lists.push(items);
-                }
-                let active: BTreeSet<String> = lists[1]
-                    .iter()
-                    .filter_map(|item| item["id"].as_str().map(str::to_owned))
-                    .collect();
-                let items = lists.swap_remove(0);
-                archived.extend(
-                    items
-                        .iter()
-                        .filter_map(|item| item["id"].as_str())
-                        .filter(|id| !active.contains(*id))
-                        .map(str::to_owned),
-                );
-                listed.insert(vault_key.clone(), items);
-            }
-            let matches: Vec<&str> = listed
-                .get(&vault_key)
-                .into_iter()
-                .flatten()
-                .filter(|item| {
-                    item["id"].as_str() == Some(title.as_str())
-                        || item["title"]
-                            .as_str()
-                            .is_some_and(|found| found.trim().eq_ignore_ascii_case(title))
-                })
-                .filter_map(|item| item["id"].as_str())
-                .collect();
-            let plan = match matches.as_slice() {
+            let items = match listed.entry(vault_key.clone()) {
+                Entry::Occupied(items) => items.into_mut(),
+                Entry::Vacant(place) => place.insert(self.list_vault(vault, values).await?),
+            };
+            let plan = match items.find(title).as_slice() {
                 // an id is never taken as a new item's title
                 [] if super::looks_like_id(title) => {
                     return Err(WriteError::Failed(format!(
                         "no item in {vault} has the id {title}, and an id is not taken as a new \
                          item's title; nothing was written"
+                    )));
+                }
+                [] if group
+                    .iter()
+                    .any(|edit| matches!(edit.change, Change::Append(_))) =>
+                {
+                    return Err(WriteError::Failed(format!(
+                        "no item in {vault} is titled \"{title}\"; nothing was written"
                     )));
                 }
                 [] => {
@@ -352,7 +452,7 @@ impl OnePassword {
                     }
                     plan_create(vault, title, &group)?
                 }
-                [id] if archived.contains(*id) => {
+                [id] if items.archived.contains(*id) => {
                     return Err(WriteError::Failed(format!(
                         "\"{title}\" in {vault} is archived; restore it in 1Password to write to \
                          it. Nothing was written"
@@ -365,7 +465,7 @@ impl OnePassword {
                         return Err(named_twice(vault, title));
                     }
                     let id = (*id).to_owned();
-                    self.plan_edit(vault, title, id, &group, &values).await?
+                    self.plan_edit(vault, title, id, &group, values).await?
                 }
                 several => {
                     return Err(WriteError::Failed(format!(
@@ -386,21 +486,36 @@ impl OnePassword {
                     id,
                     item,
                     secrets,
-                    written,
+                    written: planned,
+                    kept,
                 } => {
                     let body = Zeroizing::new(serde_json::to_vec(&item).map_err(|error| {
                         WriteError::Failed(format!("the item could not be encoded: {error}"))
                     })?);
-                    let mut redact: Vec<&str> = values.clone();
+                    let mut redact: Vec<&str> = values.to_vec();
                     redact.extend(secrets.iter().map(String::as_str));
-                    self.run(
-                        "item edit",
-                        &["item", "edit", &id, "--vault", &vault],
-                        Some(&body),
-                        &redact,
-                    )
-                    .await
-                    .map(|_| written)
+                    let edited = self
+                        .run(
+                            "item edit",
+                            &["item", "edit", &id, "--vault", &vault],
+                            Some(&body),
+                            &redact,
+                        )
+                        .await;
+                    if let (Ok(_), Some(kept)) = (&edited, &kept)
+                        && let Err(problem) = self.check_kept(&vault, &id, kept, &redact).await
+                    {
+                        let mut done = written_refs(&written);
+                        done.extend(written_refs(&planned));
+
+                        return Err(WriteError::Unconfirmed(format!(
+                            "{}{problem}; check the item and its item history in 1Password. \
+                             Nothing after it was written",
+                            written_before(&done)
+                        )));
+                    }
+
+                    edited.map(|_| planned)
                 }
                 Planned::Create {
                     vault,
@@ -415,7 +530,7 @@ impl OnePassword {
                             "item create",
                             &["item", "create", "--vault", &vault, "--format", "json", "-"],
                             Some(&body),
-                            &values,
+                            values,
                         )
                         .await;
                     match created {
@@ -464,15 +579,44 @@ impl OnePassword {
             }
         }
 
-        // the answer follows the order the program gave
-        let order = writes.references();
-        written.sort_by_key(|done| {
-            order
-                .iter()
-                .position(|reference| *reference == done.reference)
-        });
-
         Ok(written)
+    }
+
+    /// Every item of `vault`, archived ones too: a title an archived item
+    /// shares is then refused as ambiguous and an archived item's id is
+    /// known; which are archived is told by the list without them
+    async fn list_vault(&self, vault: &str, redact: &[&str]) -> Result<VaultItems, WriteError> {
+        let mut lists = Vec::with_capacity(2);
+        for archive in [true, false] {
+            let mut args = vec!["item", "list", "--vault", vault];
+            if archive {
+                args.push("--include-archive");
+            }
+            args.extend(["--format", "json"]);
+            let list = self
+                .run("item list", &args, None, redact)
+                .await
+                .map_err(|error| WriteError::Failed(error.to_string()))?;
+            let items: Vec<Value> = serde_json::from_slice(&list).map_err(|_| {
+                WriteError::Failed("`op item list` did not answer a JSON list".to_owned())
+            })?;
+            lists.push(items);
+        }
+        let active: BTreeSet<&str> = lists[1]
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        let archived = lists[0]
+            .iter()
+            .filter_map(|item| item["id"].as_str())
+            .filter(|id| !active.contains(*id))
+            .map(str::to_owned)
+            .collect();
+
+        Ok(VaultItems {
+            items: lists.swap_remove(0),
+            archived,
+        })
     }
 
     /// [`Self::write_local`] in a task of its own that runs to the end, or
@@ -482,18 +626,67 @@ impl OnePassword {
     pub(crate) async fn write_detached(
         &self,
         writes: &Writes,
-        deadline: std::time::Duration,
+        deadline: Duration,
     ) -> Result<Vec<WrittenReference>, WriteError> {
+        let batch = writes.clone();
+
+        self.detached(
+            writes.references(),
+            deadline,
+            move |onepassword: OnePassword| async move { onepassword.write_local(&batch).await },
+        )
+        .await
+    }
+
+    /// Appends with this Mac's `op`, in a task of its own as
+    /// [`Self::write_detached`]
+    ///
+    /// The text goes on a line of its own below what the field holds. A field
+    /// that ends with it already is refused, so trying again after an answer
+    /// was lost cannot add it twice
+    pub(crate) async fn append_detached(
+        &self,
+        append: &Append,
+        deadline: Duration,
+    ) -> Result<Vec<WrittenReference>, WriteError> {
+        let references = vec![append.target.reference.clone()];
+        let append = append.clone();
+
+        self.detached(
+            references,
+            deadline,
+            move |onepassword: OnePassword| async move {
+                let edit = FieldEdit {
+                    target: &append.target,
+                    change: Change::Append(&append.text),
+                };
+                onepassword
+                    .edit_local(vec![vec![edit]], &[&append.text])
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Runs `edit` to the end or to `deadline`, one at a time on this Mac, then
+    /// forgets what was held for `references`
+    async fn detached<Edit, Editing>(
+        &self,
+        references: Vec<String>,
+        deadline: Duration,
+        edit: Edit,
+    ) -> Result<Vec<WrittenReference>, WriteError>
+    where
+        Edit: FnOnce(OnePassword) -> Editing + Send + 'static,
+        Editing: Future<Output = Result<Vec<WrittenReference>, WriteError>> + Send,
+    {
         let onepassword = self.clone();
-        let writes = writes.clone();
         let task = tokio::spawn(async move {
-            let _turn = std::sync::Arc::clone(&onepassword.writing)
-                .lock_owned()
-                .await;
-            let written = tokio::time::timeout(deadline, onepassword.write_local(&writes)).await;
+            let _turn = Arc::clone(&onepassword.writing).lock_owned().await;
+            let written = tokio::time::timeout(deadline, edit(onepassword.clone())).await;
             // the caller may have stopped waiting and forgotten already, so a
             // read in between may have cached the old value again
-            onepassword.forget_written(&writes.references()).await;
+            onepassword.forget_written(&references).await;
 
             written
         });
@@ -512,7 +705,7 @@ impl OnePassword {
         vault: &str,
         title: &str,
         id: String,
-        group: &[&FieldWrite],
+        group: &[FieldEdit<'_>],
         values: &[&str],
     ) -> Result<Planned, WriteError> {
         let got = self
@@ -533,11 +726,32 @@ impl OnePassword {
                 "\"{title}\" in {vault} {reason}; nothing was written"
             )));
         }
+        let before = Contents::with_files(&item).map_err(|reason| {
+            WriteError::Failed(format!(
+                "\"{title}\" in {vault} {reason}; nothing was written"
+            ))
+        })?;
+        for write in group {
+            // set as a field, it would share its reference with the file
+            if let Some(name) = before
+                .as_ref()
+                .and_then(|before| before.file_named(write.target))
+            {
+                return Err(WriteError::Failed(format!(
+                    "{} names the attached file \"{}\", and a write sets text fields only: `op` \
+                     cannot replace or rename an attached file in place, so do that in the \
+                     1Password app. Nothing was written",
+                    write.target.reference,
+                    crate::prompt::one_line(name, 80)
+                )));
+            }
+        }
         // the other fields' values, so `op`'s error output never shows them
         let secrets = field_values(&item);
 
         let mut written = Vec::with_capacity(group.len());
         let mut fields_set = BTreeSet::new();
+        let mut any_value = BTreeSet::new();
         for write in group {
             let (outcome, index) = set_field(&mut item, write).map_err(|reason| {
                 WriteError::Failed(format!(
@@ -553,10 +767,35 @@ impl OnePassword {
                     write.target.reference
                 )));
             }
+            // an append's field must end with exactly the old text and the new
+            if let Change::Set(_) = write.change {
+                any_value.insert(index);
+            }
             written.push(WrittenReference {
                 reference: write.target.reference.clone(),
                 outcome,
             });
+        }
+
+        let kept = before
+            .map(|before| Kept::new(&before, &item, any_value).map(Box::new))
+            .transpose()
+            .map_err(|reason| {
+                WriteError::Failed(format!(
+                    "\"{title}\" in {vault}: {reason}; nothing was written"
+                ))
+            })?;
+        if let Some(kept) = &kept {
+            let mut redact: Vec<&str> = values.to_vec();
+            redact.extend(secrets.iter().map(String::as_str));
+            self.rehearse(vault, &id, &item, kept, &redact)
+                .await
+                .map_err(|problem| {
+                    WriteError::Failed(format!(
+                        "\"{title}\" in {vault} has attached files, and {problem}; nothing was \
+                         written"
+                    ))
+                })?;
         }
 
         Ok(Planned::Edit {
@@ -565,12 +804,90 @@ impl OnePassword {
             item,
             secrets,
             written,
+            kept,
         })
+    }
+
+    /// Has `op` work out the edit to `item` without making it, and says what
+    /// the result would lose of `kept`, if anything
+    ///
+    /// The dry run is the edit up to the save, so it shows what this version
+    /// of `op` does with attached files; one without `--dry-run` fails here
+    async fn rehearse(
+        &self,
+        vault: &str,
+        id: &str,
+        item: &Value,
+        kept: &Kept,
+        redact: &[&str],
+    ) -> Result<(), String> {
+        let body = Zeroizing::new(
+            serde_json::to_vec(item)
+                .map_err(|error| format!("the item could not be encoded: {error}"))?,
+        );
+        let args = [
+            "item",
+            "edit",
+            id,
+            "--vault",
+            vault,
+            "--dry-run",
+            "--reveal",
+            "--format",
+            "json",
+        ];
+        let preview = self
+            .run("item edit --dry-run", &args, Some(&body), redact)
+            .await
+            .map_err(|error| format!("the edit could not be tried first: {error}"))?;
+        let preview = Zeroizing::new(preview);
+        let preview: Value = serde_json::from_slice(&preview)
+            .map_err(|_| "`op item edit --dry-run` did not answer a JSON item".to_owned())?;
+
+        match kept.missing_from(&preview) {
+            Some(lost) => Err(format!(
+                "this edit through `op` would lose or change {lost}"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Reads the edited item back from 1Password, past `op`'s cache, and says
+    /// what it no longer holds of `kept`, if anything
+    async fn check_kept(
+        &self,
+        vault: &str,
+        id: &str,
+        kept: &Kept,
+        redact: &[&str],
+    ) -> Result<(), String> {
+        let args = [
+            "item",
+            "get",
+            id,
+            "--vault",
+            vault,
+            "--cache=false",
+            "--format",
+            "json",
+        ];
+        let unread = "the item could not be read back to check its attached files";
+        let got = self
+            .run("item get", &args, None, redact)
+            .await
+            .map_err(|error| format!("{unread}: {error}"))?;
+        let got = Zeroizing::new(got);
+        let item: Value = serde_json::from_slice(&got).map_err(|_| unread.to_owned())?;
+
+        match kept.missing_from(&item) {
+            Some(lost) => Err(format!("the item no longer holds {lost} as it was")),
+            None => Ok(()),
+        }
     }
 }
 
 /// A new `API_CREDENTIAL` item titled `title` holding the group's fields
-fn plan_create(vault: &str, title: &str, group: &[&FieldWrite]) -> Result<Planned, WriteError> {
+fn plan_create(vault: &str, title: &str, group: &[FieldEdit<'_>]) -> Result<Planned, WriteError> {
     let mut item = json!({
         "title": title,
         "category": DEFAULT_CATEGORY,
@@ -600,8 +917,7 @@ fn plan_create(vault: &str, title: &str, group: &[&FieldWrite]) -> Result<Planne
 
 /// Why an item cannot go through a JSON template edit, if it cannot: `op
 /// item edit` overwrites a passkey from a template (`op item edit --help`,
-/// op 2.42), and whether attached files survive one is not known, so items
-/// holding either are refused
+/// op 2.42)
 ///
 /// How `op item get` shows a passkey is not confirmed, so every Login and
 /// Passkey item is refused, not only one whose JSON names a passkey
@@ -617,15 +933,6 @@ fn unsafe_to_edit(item: &Value) -> Option<&'static str> {
         return Some(
             "is a Login or Passkey item, which can hold a passkey an edit through `op` would lose",
         );
-    }
-    let has_files = item["files"]
-        .as_array()
-        .is_some_and(|files| !files.is_empty());
-    let document = item["category"]
-        .as_str()
-        .is_some_and(|category| category.eq_ignore_ascii_case("DOCUMENT"));
-    if has_files || document {
-        return Some("has an attached file, which an edit through `op` might lose");
     }
 
     None
@@ -661,14 +968,14 @@ fn field_values(item: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Sets `write`'s field on `item`, adding the field, and its section, when
+/// Makes `edit` on `item`, adding the field, and its section, when
 /// missing; an existing field keeps its type and a new one is `CONCEALED`.
 /// Returns what happened and the index of the field set
 ///
 /// Names match a label without regard to case, or an id exactly. Without a
 /// section, a field in any section matches, as `op read` finds it
-fn set_field(item: &mut Value, write: &FieldWrite) -> Result<(WriteOutcome, usize), String> {
-    let target = &write.target;
+fn set_field(item: &mut Value, edit: &FieldEdit<'_>) -> Result<(WriteOutcome, usize), String> {
+    let target = edit.target;
     let Some(object) = item.as_object_mut() else {
         return Err("the item is not a JSON object".to_owned());
     };
@@ -721,17 +1028,35 @@ fn set_field(item: &mut Value, write: &FieldWrite) -> Result<(WriteOutcome, usiz
             let Some(field) = fields.get_mut(*index).and_then(Value::as_object_mut) else {
                 return Err("a field is not a JSON object".to_owned());
             };
-            field.insert(
-                "value".to_owned(),
-                Value::String(write.value.as_str().to_owned()),
-            );
+            let value = match edit.change {
+                Change::Set(value) => value.to_owned(),
+                Change::Append(text) => appended(field, text)?,
+            };
+            field.insert("value".to_owned(), Value::String(value));
             // worked out by 1Password from the old value
             field.remove("entropy");
             field.remove("password_details");
 
             Ok((WriteOutcome::Set, *index))
         }
+        // `op` may leave the notes out of an item that has none; added under
+        // any other id they would be a custom field beside them
+        [] if section_id.is_none() && target.field.eq_ignore_ascii_case(NOTES_FIELD) => {
+            let (Change::Set(value) | Change::Append(value)) = edit.change;
+            fields.push(json!({
+                "id": NOTES_FIELD,
+                "type": "STRING",
+                "purpose": "NOTES",
+                "label": NOTES_FIELD,
+                "value": value,
+            }));
+
+            Ok((WriteOutcome::Added, fields.len() - 1))
+        }
         [] => {
+            let Change::Set(value) = edit.change else {
+                return Err("the item has no such field to append to".to_owned());
+            };
             let taken: Vec<&str> = fields
                 .iter()
                 .filter_map(|field| field["id"].as_str())
@@ -743,10 +1068,7 @@ fn set_field(item: &mut Value, write: &FieldWrite) -> Result<(WriteOutcome, usiz
             );
             field.insert("label".to_owned(), Value::String(target.field.clone()));
             field.insert("type".to_owned(), Value::String("CONCEALED".to_owned()));
-            field.insert(
-                "value".to_owned(),
-                Value::String(write.value.as_str().to_owned()),
-            );
+            field.insert("value".to_owned(), Value::String(value.to_owned()));
             if let Some(id) = section_id {
                 field.insert("section".to_owned(), json!({ "id": id }));
             }
@@ -759,6 +1081,31 @@ fn set_field(item: &mut Value, write: &FieldWrite) -> Result<(WriteOutcome, usiz
             target.field
         )),
     }
+}
+
+/// The text of `field` with `text` on a new line below it
+fn appended(field: &Map<String, Value>, text: &str) -> Result<String, String> {
+    let is_text = field
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("STRING"));
+    if !is_text {
+        return Err("only a text field, such as the notes, can be appended to".to_owned());
+    }
+    let old = field
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if old == text || old.ends_with(&format!("\n{text}")) {
+        return Err("the field already ends with this text".to_owned());
+    }
+    let between = if old.is_empty() || old.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+
+    Ok(format!("{old}{between}{text}"))
 }
 
 /// The array at `key` of `object`, created when missing
@@ -825,6 +1172,72 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         )
+    }
+
+    fn set(write: &FieldWrite) -> FieldEdit<'_> {
+        FieldEdit {
+            target: &write.target,
+            change: Change::Set(&write.value),
+        }
+    }
+
+    #[test]
+    fn text_is_appended_on_its_own_line_to_text_fields_only() -> Result<(), String> {
+        let append = |field: Value, reference: &str, text: &str| -> Result<Value, String> {
+            let target = WriteTarget::parse(reference)?;
+            let mut item = json!({ "fields": [field] });
+            let edit = FieldEdit {
+                target: &target,
+                change: Change::Append(text),
+            };
+            let (_, index) = set_field(&mut item, &edit)?;
+
+            Ok(item["fields"][index].clone())
+        };
+        let notes = |value: &str| {
+            json!({ "id": "notesPlain", "type": "STRING", "purpose": "NOTES",
+                    "label": "notesPlain", "value": value })
+        };
+        let reference = "op://V/I/notesPlain";
+        for (old, text, new) in [
+            (
+                "line one\nline two",
+                "line three",
+                "line one\nline two\nline three",
+            ),
+            ("line one\n", "line two", "line one\nline two"),
+            (
+                "line one",
+                "\nline two\nline three",
+                "line one\n\nline two\nline three",
+            ),
+            ("", "first", "first"),
+            // the end of a line is not the line
+            ("not done", "done", "not done\ndone"),
+        ] {
+            assert_eq!(
+                append(notes(old), reference, text),
+                Ok(notes(new)),
+                "{old:?}"
+            );
+        }
+        for old in ["done", "before\ndone"] {
+            assert_eq!(
+                append(notes(old), reference, "done"),
+                Err("the field already ends with this text".to_owned())
+            );
+        }
+
+        // no notes shown at all: the built-in field, not a custom one
+        let other = json!({ "id": "token", "label": "token", "type": "CONCEALED", "value": "x" });
+        assert_eq!(
+            append(other.clone(), reference, "first"),
+            Ok(notes("first"))
+        );
+        assert!(append(other.clone(), "op://V/I/token", "more").is_err());
+        assert!(append(other, "op://V/I/missing", "more").is_err());
+
+        Ok(())
     }
 
     #[test]
@@ -894,7 +1307,7 @@ mod tests {
         let outcomes: Vec<WriteOutcome> = batch
             .0
             .iter()
-            .map(|write| set_field(&mut item, write).map(|(outcome, _)| outcome))
+            .map(|write| set_field(&mut item, &set(write)).map(|(outcome, _)| outcome))
             .collect::<Result<_, _>>()?;
         assert_eq!(
             outcomes,
@@ -919,7 +1332,7 @@ mod tests {
         let again = item.clone();
         for write in &batch.0 {
             assert_eq!(
-                set_field(&mut item, write).map(|(outcome, _)| outcome),
+                set_field(&mut item, &set(write)).map(|(outcome, _)| outcome),
                 Ok(WriteOutcome::Set)
             );
         }
@@ -944,7 +1357,7 @@ mod tests {
         });
         let indexes: Vec<usize> = batch
             .iter()
-            .map(|write| set_field(&mut item, write).map(|(_, index)| index))
+            .map(|write| set_field(&mut item, &set(write)).map(|(_, index)| index))
             .collect::<Result<_, _>>()?;
         assert_eq!(indexes, [0, 0]);
 
@@ -952,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn items_with_passkeys_or_files_are_refused() {
+    fn items_with_passkeys_are_refused_whether_or_not_they_have_files() {
         let refused = |item: Value| unsafe_to_edit(&item).map(|reason| reason.split(',').next());
         assert_eq!(
             refused(json!({ "fields": [{ "type": "PASSKEY" }] })),
@@ -967,12 +1380,13 @@ mod tests {
             refused(json!({ "category": "LOGIN", "fields": [] })),
             Some(Some("is a Login or Passkey item"))
         );
+        let files = json!([{ "id": "f1", "name": "cert.p12", "size": 5 }]);
         assert_eq!(
-            refused(json!({ "files": [{ "name": "cert.p12" }] })),
-            Some(Some("has an attached file"))
+            refused(json!({ "category": "LOGIN", "files": files })),
+            Some(Some("is a Login or Passkey item"))
         );
         assert_eq!(
-            unsafe_to_edit(&json!({ "category": "API_CREDENTIAL", "files": [] })),
+            unsafe_to_edit(&json!({ "category": "API_CREDENTIAL", "files": files })),
             None
         );
     }

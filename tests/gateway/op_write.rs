@@ -26,6 +26,10 @@ const CREATED: &str = "new-service-token-88e0";
 /// what `item edit` reads on stdin, keeps what `item create` reads, and reads
 /// [`REFERENCE`] from the current item. It logs each call's arguments and
 /// environment
+///
+/// `item edit --dry-run` answers what it reads and writes nothing. An `op` that
+/// loses part of an item is played by `preview-<id>.json`, answered to a dry
+/// run instead, and `saved-<id>.json`, stored by an edit instead
 fn vault_op() -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
     let directory = temp_state_dir();
     std::fs::create_dir_all(&directory)?;
@@ -42,7 +46,10 @@ case "$1 $2" in
     elif [ -e "$d/list-$4.json" ]; then cat "$d/list-$4.json"; else printf '[]'; fi ;;
   'item get') cat "$d/item-$3.json" ;;
   'item edit') if [ "$3" = broken1 ]; then echo "[ERROR] the server refused the edit" >&2; exit 1; fi
-    cat > "$d/item-$3.json"; echo "$3" >> "$d/edits.log" ;;
+    case "$*" in *--dry-run*) cat > "$d/dry-run-$3.json"
+      if [ -e "$d/preview-$3.json" ]; then cat "$d/preview-$3.json"; else cat "$d/dry-run-$3.json"; fi
+      exit 0 ;; esac
+    cat > "$d/item-$3.json"; [ -e "$d/saved-$3.json" ] && cp "$d/saved-$3.json" "$d/item-$3.json"; echo "$3" >> "$d/edits.log" ;;
   'item create') cat > "$d/created.json"; printf '{{"id":"newitem1"}}' ;;
   'read --no-newline') echo "$3" >> "$d/reads.log"
     case "$3" in
@@ -122,9 +129,16 @@ esac
         directory.join("item-doc1.json"),
         json!({
             "category": "API_CREDENTIAL",
-            "fields": [{ "id": "token", "label": "token", "type": "CONCEALED", "value": "x" }],
-            "files": [{ "id": "f1", "name": "cert.p12", "size": 5 }],
+            "fields": [
+                { "id": "token", "label": "token", "type": "CONCEALED", "value": "x" },
+                { "id": "client_secret", "label": "client_secret", "type": "CONCEALED",
+                  "value": CLIENT_SECRET },
+            ],
+            "files": [{ "id": "f1", "name": "cert.p12", "size": 5,
+                        "section": { "id": "certs", "label": "Certs" } }],
             "id": "doc1",
+            "sections": [{ "id": "certs", "label": "Certs" }],
+            "tags": ["build"],
             "title": "Signing Cert",
         })
         .to_string(),
@@ -406,7 +420,7 @@ async fn a_write_nobody_may_make_is_refused_before_anyone_is_asked() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_item_holding_a_passkey_or_a_file_is_left_as_it_was() -> TestResult {
+async fn an_item_that_may_hold_a_passkey_is_left_as_it_was() -> TestResult {
     let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
         return Ok(());
     };
@@ -422,11 +436,6 @@ async fn an_item_holding_a_passkey_or_a_file_is_left_as_it_was() -> TestResult {
         message.contains("\"Passkey Login\" in Private holds a passkey"),
         "{body}"
     );
-    let body = rig
-        .write(json!([{ "reference": "op://Private/Signing Cert/token", "value": NEW }]))
-        .await?;
-    let message = body["failed"]["message"].as_str().unwrap_or_default();
-    assert!(message.contains("has an attached file"), "{body}");
     // how `op` shows a passkey is unconfirmed, so a Login with none showing
     // is refused too
     let body = rig
@@ -447,6 +456,362 @@ async fn an_item_holding_a_passkey_or_a_file_is_left_as_it_was() -> TestResult {
     assert_eq!(field(&item(&rig.op, "xpost1")?, "refresh_token"), Some(OLD));
     assert!(!op_file(&rig.op, "argv.log").contains("item edit"));
     assert_unseen(&rig.op, "");
+
+    rig.harness.stop().await
+}
+
+const CERT_TOKEN: &str = "op://Private/Signing Cert/token";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_with_an_attached_file_is_edited_with_everything_else_kept() -> TestResult {
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+    let mut expected = item(&rig.op, "doc1")?;
+
+    let added = "op://Private/Signing Cert/certs/passphrase";
+    let body = rig
+        .write(json!([
+            { "reference": CERT_TOKEN, "value": NEW },
+            { "reference": added, "value": ACCESS },
+        ]))
+        .await?;
+    assert_eq!(
+        body["written"]["written"],
+        json!([
+            { "reference": CERT_TOKEN, "outcome": "set" },
+            { "reference": added, "outcome": "added" },
+        ]),
+        "{body}"
+    );
+    assert_eq!(rig.write_prompts().len(), 1);
+
+    // the item is what it was but for the two fields: file id, name, size
+    // and section, the other field, the tags
+    expected["fields"][0]["value"] = json!(NEW);
+    expected["fields"].as_array_mut().ok_or("fields")?.push(
+        json!({ "id": "passphrase", "label": "passphrase", "type": "CONCEALED",
+                      "value": ACCESS, "section": { "id": "certs" } }),
+    );
+    assert_eq!(item(&rig.op, "doc1")?, expected);
+
+    // tried first, written once, then read back past the cache; no file is
+    // ever uploaded
+    let argv = op_file(&rig.op, "argv.log");
+    let calls: Vec<&str> = argv.lines().filter(|line| line.contains("doc1")).collect();
+    assert_eq!(
+        calls,
+        [
+            "item get doc1 --vault Private --format json",
+            "item edit doc1 --vault Private --dry-run --reveal --format json",
+            "item edit doc1 --vault Private",
+            "item get doc1 --vault Private --cache=false --format json",
+        ]
+    );
+    assert_eq!(op_file(&rig.op, "edits.log"), "doc1\n");
+    assert_unseen(&rig.op, &body.to_string());
+
+    rig.harness.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_would_lose_an_attached_file_is_not_made() -> TestResult {
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+    let before = item(&rig.op, "doc1")?;
+    let batch = json!([
+        { "reference": REFERENCE, "value": NEW },
+        { "reference": CERT_TOKEN, "value": NEW },
+    ]);
+
+    // an `op` that drops the file, gives it another identity, or loses a field
+    let mut renewed = before.clone();
+    renewed["files"][0]["id"] = json!("f2");
+    let mut dropped = before.clone();
+    dropped["files"] = json!([]);
+    let mut other_field = before.clone();
+    other_field["fields"][1]["value"] = json!("");
+    for (preview, lost) in [
+        (dropped.to_string(), "the attached file \"cert.p12\""),
+        (renewed.to_string(), "the attached file \"cert.p12\""),
+        (other_field.to_string(), "the field \"client_secret\""),
+        ("not json".to_owned(), "did not answer a JSON item"),
+    ] {
+        std::fs::write(rig.op.join("preview-doc1.json"), preview)?;
+        let body = rig.write(batch.clone()).await?;
+        let message = body["failed"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(lost), "{body}");
+        assert!(message.contains("nothing was written"), "{body}");
+        assert_unseen(&rig.op, &body.to_string());
+    }
+
+    // nor is anything else in the batch written
+    assert_eq!(op_file(&rig.op, "edits.log"), "");
+    assert_eq!(item(&rig.op, "doc1")?, before);
+    assert_eq!(field(&item(&rig.op, "xpost1")?, "refresh_token"), Some(OLD));
+
+    rig.harness.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_lost_despite_the_dry_run_is_reported_as_unconfirmed() -> TestResult {
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+    let mut saved = item(&rig.op, "doc1")?;
+    saved["fields"][0]["value"] = json!(NEW);
+    saved["files"] = json!([]);
+    std::fs::write(rig.op.join("saved-doc1.json"), saved.to_string())?;
+
+    let body = rig
+        .write(json!([
+            { "reference": CERT_TOKEN, "value": NEW },
+            { "reference": REFERENCE, "value": NEW },
+        ]))
+        .await?;
+    let message = body["unconfirmed"]["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains(&format!(
+            "{CERT_TOKEN} was written; the item no longer holds the attached file \"cert.p12\""
+        )),
+        "{body}"
+    );
+    assert!(message.contains("item history"), "{body}");
+    assert_unseen(&rig.op, &body.to_string());
+
+    // the write stops there
+    assert_eq!(op_file(&rig.op, "edits.log"), "doc1\n");
+    assert_eq!(field(&item(&rig.op, "xpost1")?, "refresh_token"), Some(OLD));
+
+    rig.harness.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reference_to_an_attached_file_or_a_login_with_one_is_refused() -> TestResult {
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+
+    // as a field it would share the file's reference
+    for reference in [
+        "op://Private/Signing Cert/cert.p12",
+        "op://Private/Signing Cert/Certs/CERT.p12",
+    ] {
+        let body = rig
+            .write(json!([{ "reference": reference, "value": NEW }]))
+            .await?;
+        let message = body["failed"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("names the attached file \"cert.p12\""),
+            "{body}"
+        );
+    }
+
+    // a passkey stays protected on an item that also has a file
+    let mut login = item(&rig.op, "login1")?;
+    login["files"] = json!([{ "id": "f1", "name": "cert.p12", "size": 5 }]);
+    std::fs::write(rig.op.join("item-login1.json"), login.to_string())?;
+    let body = rig
+        .write(json!([{ "reference": "op://Private/Plain Login/password", "value": NEW }]))
+        .await?;
+    let message = body["failed"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("is a Login or Passkey item"), "{body}");
+    assert!(!op_file(&rig.op, "argv.log").contains("item edit"));
+
+    rig.harness.stop().await
+}
+
+const NOTES: &str = "op://Private/Signing Cert/notesPlain";
+const OLD_NOTES: &str = "Issued by \"Example CA\"\nPassword is in: the token field\n";
+
+/// Gives the item with an attached file notes, and answers the item
+fn with_notes(op: &std::path::Path) -> Result<Value, Box<dyn Error>> {
+    let mut cert = item(op, "doc1")?;
+    cert["fields"].as_array_mut().ok_or("fields")?.push(
+        json!({ "id": "notesPlain", "type": "STRING", "purpose": "NOTES",
+                      "label": "notesPlain", "value": OLD_NOTES }),
+    );
+    std::fs::write(op.join("item-doc1.json"), cert.to_string())?;
+
+    Ok(cert)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn notes_are_appended_to_on_an_item_with_an_attached_file() -> TestResult {
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+    let mut expected = with_notes(&rig.op)?;
+    let args = ["op", "append", NOTES, "--reason", "note the renewal"];
+    let added = "Renewed: 2026-12-21\nNext: 2027-12-21";
+
+    let (ok, stdout, stderr) = rig
+        .harness
+        .cli_with_stdin(&args, format!("{added}\n").as_bytes())
+        .await?;
+    assert!(ok, "{stderr}");
+    assert_eq!(stdout, format!("appended to {NOTES}\n"));
+
+    // the notes hold the old text and the new; nothing else is different
+    expected["fields"][2]["value"] = json!(format!("{OLD_NOTES}{added}"));
+    assert_eq!(item(&rig.op, "doc1")?, expected);
+    assert_eq!(
+        rig.mac.shown(),
+        [format!(
+            "touch_id add text from a program on this Mac to the end of {NOTES} in 1Password, \
+             keeping what is there, for \"note the renewal\""
+        )]
+    );
+    let argv = op_file(&rig.op, "argv.log");
+    assert!(argv.contains("item edit doc1 --vault Private --dry-run"));
+    assert!(!argv.contains("Renewed") && !argv.contains("Example CA"));
+    assert_unseen(&rig.op, &format!("{stdout}{stderr}"));
+
+    // run again, as after a lost answer, it adds nothing
+    let (ok, _, stderr) = rig.harness.cli_with_stdin(&args, added.as_bytes()).await?;
+    assert!(!ok);
+    assert!(stderr.contains("already ends with this text"), "{stderr}");
+    assert_eq!(item(&rig.op, "doc1")?, expected);
+    assert_eq!(op_file(&rig.op, "edits.log"), "doc1\n");
+
+    rig.harness.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_that_cannot_keep_everything_is_not_made() -> TestResult {
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+    let append = async |reference: &str| -> Result<Value, Box<dyn Error>> {
+        let (status, body) = rig
+            .harness
+            .admin_json(
+                "/admin/op/append",
+                &json!({ "reference": reference, "text": "more", "reason": "note it" }),
+            )
+            .await?;
+        assert_eq!(status, 200, "{body}");
+        assert!(!body.to_string().contains("Example CA"), "{body}");
+
+        Ok(body)
+    };
+    let before = with_notes(&rig.op)?;
+
+    // refused before anyone is asked: another vault, no owner proof, the
+    // owner away
+    let body = append("op://Work/Signing Cert/notesPlain").await?;
+    let message = body["failed"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("not in [secrets] write_vaults"), "{body}");
+    let response = rig
+        .harness
+        .http
+        .post(format!("{}/admin/op/append", rig.harness.admin_base()))
+        .json(&json!({ "reference": NOTES, "text": "more", "reason": "x" }))
+        .send()
+        .await?;
+    assert_eq!(response.status().as_u16(), 403);
+    rig.mac.set_present(false);
+    let body = append(NOTES).await?;
+    let message = body["failed"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("the owner is away"), "{body}");
+    rig.mac.set_present(true);
+    assert!(rig.mac.shown().is_empty(), "{:?}", rig.mac.shown());
+    assert_eq!(op_file(&rig.op, "argv.log"), "");
+
+    // an `op` that would replace the notes, or drop the file
+    let mut replaced = before.clone();
+    replaced["fields"][2]["value"] = json!("more");
+    let mut dropped = before.clone();
+    dropped["fields"][2]["value"] = json!(format!("{OLD_NOTES}more"));
+    dropped["files"] = json!([]);
+    for (preview, lost) in [
+        (replaced, "the field \"notesPlain\""),
+        (dropped, "the attached file \"cert.p12\""),
+    ] {
+        std::fs::write(rig.op.join("preview-doc1.json"), preview.to_string())?;
+        let body = append(NOTES).await?;
+        let message = body["failed"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(lost), "{body}");
+        assert!(message.contains("nothing was written"), "{body}");
+    }
+
+    // a Login, a field that is not text, an item that is not there
+    for (reference, why) in [
+        (
+            "op://Private/Plain Login/notesPlain",
+            "is a Login or Passkey item",
+        ),
+        (CERT_TOKEN, "only a text field"),
+        ("op://Private/Missing/notesPlain", "no item in Private"),
+    ] {
+        let body = append(reference).await?;
+        let message = body["failed"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(why), "{body}");
+    }
+
+    assert_eq!(op_file(&rig.op, "edits.log"), "");
+    assert_eq!(op_file(&rig.op, "created.json"), "");
+    assert_eq!(item(&rig.op, "doc1")?, before);
+
+    rig.harness.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_field_added_to_an_item_with_an_attached_file_is_checked_to_be_there() -> TestResult {
+    let Some(rig) = Rig::start(true, "write_vaults = [\"Private\"]").await? else {
+        return Ok(());
+    };
+    let append = json!({ "reference": NOTES, "text": "first note", "reason": "note it" });
+    let write = json!({
+        "values": [{ "reference": "op://Private/Signing Cert/extra", "value": "sk-extra-value" }],
+        "reason": "add it",
+    });
+    let before = item(&rig.op, "doc1")?;
+
+    // an `op` whose dry run leaves the new field out
+    let preview = rig.op.join("preview-doc1.json");
+    std::fs::write(&preview, before.to_string())?;
+    for (path, request, field) in [
+        ("/admin/op/append", &append, "the field \"notesPlain\""),
+        ("/admin/op/write", &write, "the field \"extra\""),
+    ] {
+        let (_, body) = rig.harness.admin_json(path, request).await?;
+        let message = body["failed"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains(field), "{body}");
+        assert!(message.contains("nothing was written"), "{body}");
+    }
+    assert_eq!(op_file(&rig.op, "edits.log"), "");
+    std::fs::remove_file(preview)?;
+
+    // one that saves the item without the note, or with another text
+    let saved = rig.op.join("saved-doc1.json");
+    let mut other = before.clone();
+    other["fields"].as_array_mut().ok_or("fields")?.push(
+        json!({ "id": "notesPlain", "type": "STRING", "purpose": "NOTES",
+                      "label": "notesPlain", "value": "first" }),
+    );
+    for kept in [&before, &other] {
+        std::fs::write(rig.op.join("item-doc1.json"), before.to_string())?;
+        std::fs::write(&saved, kept.to_string())?;
+        let (_, body) = rig.harness.admin_json("/admin/op/append", &append).await?;
+        let message = body["unconfirmed"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("the field \"notesPlain\""), "{body}");
+    }
+    std::fs::remove_file(saved)?;
+
+    // one that keeps it: the notes are the built-in field, and are told as added
+    std::fs::write(rig.op.join("item-doc1.json"), before.to_string())?;
+    let (_, body) = rig.harness.admin_json("/admin/op/append", &append).await?;
+    assert_eq!(
+        body["written"]["written"],
+        json!([{ "reference": NOTES, "outcome": "added" }]),
+        "{body}"
+    );
+    let mut expected = other;
+    let notes = expected["fields"].as_array().ok_or("fields")?.len() - 1;
+    expected["fields"][notes]["value"] = json!("first note");
+    assert_eq!(item(&rig.op, "doc1")?, expected);
 
     rig.harness.stop().await
 }

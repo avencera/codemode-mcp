@@ -515,6 +515,19 @@ enum OpCommand {
         #[arg(long)]
         companion: Option<String>,
     },
+    /// Add text from stdin to the end of a text field in 1Password, such as an
+    /// item's notes (`notesPlain`), approved with Touch ID on this Mac
+    ///
+    /// What the field holds stays, and the text goes on a new line below it;
+    /// `op write` would replace it
+    #[command(after_long_help = OP_APPEND_AFTER_HELP)]
+    Append {
+        /// The `op://vault/item/[section/]field` reference to add to
+        reference: String,
+        /// Why the text is added; the prompt shows it
+        #[arg(long)]
+        reason: String,
+    },
     /// Run a command with 1Password values in its environment only, like
     /// `op run`, with one approval for all of them
     ///
@@ -555,10 +568,24 @@ reused from earlier approvals.
 
 What it does: each field named is set, keeping its type; a field the item lacks is added as a \
 concealed field (in the named section, created if needed), and an item the vault lacks is created \
-as an API credential. 1Password's item history keeps every older value. Items holding a passkey or \
-an attached file are refused. Writing the same values again changes nothing but the history, so a \
+as an API credential. 1Password's item history keeps every older value. Items that can hold \
+a passkey (Logins) are refused. An item with attached files is edited only when `op`'s own dry run \
+shows every file and other field kept, and is read back afterwards; the files themselves cannot be \
+written, replaced or renamed. Writing the same values again changes nothing but the history, so a \
 write that failed or went unconfirmed can be run again. Afterwards the daemon forgets what it held \
 for the references, so the next read gets the new values.";
+
+const OP_APPEND_AFTER_HELP: &str = "\
+Example: printf %s \"Renewed on 2026-12-21\" | codemode-mcp op append \
+\"op://Agents/Signing Cert/notesPlain\" --reason \"note the renewal\"
+
+Who approves: the owner, with Touch ID on this Mac, for a vault in `[secrets] write_vaults`. No other \
+Mac or phone is asked, and on a spoke the command is refused: run it on the hub.
+
+What it does: the field's text is read, the new text put on a line of its own below it, and the item \
+written back. Attached files and every other field are checked as for `op write`, and Logins are refused \
+the same way. A field that already ends with the text is left alone, so an append whose answer was \
+lost can be run again without adding it twice.";
 
 const OP_AFTER_HELP: &str = "\
 Who approves: while the owner is at this Mac, its own Touch ID prompt names every value and the \
@@ -968,6 +995,46 @@ impl<'de> serde::Deserialize<'de> for WriteMap {
         }
 
         deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// Asks the daemon to append the text on stdin, which asks the owner; exits 1
+/// when it was not added, or may not have been
+async fn op_append(config: &Config, reference: String, reason: String) -> Result<()> {
+    let request = admin::OpAppendRequest {
+        reference: reference.trim().to_owned(),
+        text: read_stdin_value("`printf %s \"$NOTE\" | codemode-mcp op append REFERENCE ...`")?,
+        reason: Some(reason),
+    };
+    eprintln!("Asking the owner to approve adding text in 1Password: Touch ID on this Mac...");
+    let response: admin::OpWriteResponse =
+        match admin_post_as_owner(config, "/admin/op/append", &request).await {
+            Ok(response) => response,
+            Err(error) if may_have_reached_daemon(&error) => {
+                return Err(error.wrap_err(
+                    "the daemon did not confirm the append, so the text may have been added; \
+                     check the item in 1Password, or run the same append again",
+                ));
+            }
+            Err(error) => return Err(error),
+        };
+
+    match response {
+        admin::OpWriteResponse::Written { source, .. } => {
+            eprintln!("Approved and written on {source}");
+            println!("appended to {}", request.reference);
+
+            Ok(())
+        }
+        admin::OpWriteResponse::Invalid { message } => bail!("refused: {message}"),
+        admin::OpWriteResponse::Denied { message } => {
+            bail!("denied, nothing written: {message}")
+        }
+        admin::OpWriteResponse::Failed { message } => bail!("not written: {message}"),
+        admin::OpWriteResponse::Unconfirmed { message } => bail!(
+            "the text may have been added: {message}\nCheck the item in 1Password, or run the \
+             same append again"
+        ),
     }
 }
 
@@ -2618,6 +2685,7 @@ async fn op_command(config: &Config, command: OpCommand) -> Result<()> {
             reason,
             companion,
         } => op_write(config, reference, json, reason, companion).await?,
+        OpCommand::Append { reference, reason } => op_append(config, reference, reason).await?,
         OpCommand::Inject {
             in_file,
             out_file,

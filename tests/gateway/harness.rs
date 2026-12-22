@@ -875,6 +875,7 @@ impl Harness {
             || path == "/admin/op/read"
             || path == "/admin/op/find"
             || path == "/admin/op/write"
+            || path == "/admin/op/append"
             || path == "/admin/secrets/forget"
         {
             request = request.header(

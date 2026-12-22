@@ -131,6 +131,25 @@ pub fn write_prompt_text(items: &[String], place: &str, reason: Option<&str>) ->
         items.len(),
         shown.join(", ")
     );
+    push_reason(&mut text, reason);
+
+    text
+}
+
+/// Text of the Touch ID prompt approving a program's append to the field
+/// `reference` on this Mac, shown whole with the reason quoted
+pub fn append_prompt_text(reference: &str, reason: Option<&str>) -> String {
+    let mut text = format!(
+        "add text from a program on this Mac to the end of {} in 1Password, keeping what is there",
+        one_line(reference, usize::MAX)
+    );
+    push_reason(&mut text, reason);
+
+    text
+}
+
+/// Ends a write's prompt with the program's reason, quoted
+fn push_reason(text: &mut String, reason: Option<&str>) {
     match reason.filter(|reason| !reason.trim().is_empty()) {
         Some(reason) => {
             text.push_str(", for ");
@@ -138,8 +157,6 @@ pub fn write_prompt_text(items: &[String], place: &str, reason: Option<&str>) ->
         }
         None => text.push_str(", no reason given"),
     }
-
-    text
 }
 
 /// Text of the Touch ID prompt for a program's find at `place`: every query
