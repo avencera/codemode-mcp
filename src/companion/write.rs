@@ -12,7 +12,7 @@
 //! history entry. A write whose answer is lost is reported as unconfirmed,
 //! never as refused
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use tokio::{sync::watch, task::JoinSet, time::Instant};
 
@@ -27,7 +27,7 @@ use crate::{
     prompt,
     secrets::{
         OnePassword, PHONE_GRACE,
-        write::{WriteError, Writes},
+        write::{Append, WriteError, Writes},
     },
 };
 
@@ -88,6 +88,14 @@ enum Miss {
 }
 
 impl Miss {
+    /// Why this Mac's own `op` did not write
+    fn here(error: WriteError) -> Self {
+        match error {
+            WriteError::Failed(message) => Self::Failed(format!("this Mac: {message}")),
+            WriteError::Unconfirmed(message) => Self::Unconfirmed(format!("this Mac: {message}")),
+        }
+    }
+
     fn from_failure(source: &str, failure: CompanionFailure) -> Self {
         match failure {
             CompanionFailure::Refused {
@@ -164,7 +172,7 @@ impl OnePassword {
 
                 Some(format!("this Mac: skipped, {name} was asked for"))
             }
-            None => self.why_not_here(&ask.writes).await,
+            None => self.why_not_here(&ask.writes.vaults()).await,
         };
         let local = skipped.is_none();
         if !local && peers.is_empty() {
@@ -232,19 +240,19 @@ impl OnePassword {
         Ok(ProgramWritten { source, written })
     }
 
-    /// Why this Mac cannot write `writes` without asking anyone, if it
+    /// Why this Mac cannot write to `vaults` without asking anyone, if it
     /// cannot: no Touch ID, a vault not in `[secrets] write_vaults`, or the
     /// owner away
-    async fn why_not_here(&self, writes: &Writes) -> Option<String> {
+    async fn why_not_here(&self, vaults: &BTreeSet<&str>) -> Option<String> {
         let Some(on_mac) = self.on_mac() else {
             return Some("this Mac: no Touch ID".to_owned());
         };
         if !on_mac.config.touch_id {
             return Some("this Mac: Touch ID is off".to_owned());
         }
-        let refused: Vec<&str> = writes
-            .vaults()
-            .into_iter()
+        let refused: Vec<&str> = vaults
+            .iter()
+            .copied()
             .filter(|vault| !self.allows_write(vault))
             .collect();
         if !refused.is_empty() {
@@ -267,31 +275,74 @@ impl OnePassword {
         writes: &Writes,
         reason: Option<&str>,
     ) -> Result<Vec<WrittenReference>, Miss> {
-        let Some(on_mac) = self.on_mac() else {
-            return Err(Miss::Failed("this Mac: no Touch ID".to_owned()));
-        };
         let text = prompt::write_prompt_text(&writes.references(), "this Mac", reason);
-        match on_mac.mac.touch_id(&text, CANCEL_TITLE).await {
-            TouchId::Approved => {}
-            TouchId::Review => return Err(Miss::Denied("this Mac: not approved".to_owned())),
-            TouchId::Away => {
-                return Err(Miss::Failed(
-                    "this Mac: the prompt was taken down, the owner seems away".to_owned(),
-                ));
-            }
-            TouchId::Unavailable => {
-                return Err(Miss::Failed("this Mac: Touch ID is unavailable".to_owned()));
-            }
-        }
+        self.approve_here(&text).await?;
 
         self.write_detached(writes, WRITE_DEADLINE)
             .await
-            .map_err(|error| match error {
-                WriteError::Failed(message) => Miss::Failed(format!("this Mac: {message}")),
-                WriteError::Unconfirmed(message) => {
-                    Miss::Unconfirmed(format!("this Mac: {message}"))
-                }
-            })
+            .map_err(Miss::here)
+    }
+
+    /// Appends text to a field on behalf of a program once this Mac's owner
+    /// approves with Touch ID
+    ///
+    /// No companion is raced: two Macs that both write a batch end the same,
+    /// but two that both append would add the text twice, and a companion
+    /// from before appends would replace the field. A spoke leaves it to the
+    /// hub's own command
+    pub async fn append_for_program(
+        &self,
+        append: &Append,
+        reason: &str,
+    ) -> Result<ProgramWritten, ProgramWriteError> {
+        if self.hub().is_some() {
+            return Err(ProgramWriteError::Invalid(
+                "text is appended on the hub Mac only; run the command there".to_owned(),
+            ));
+        }
+        let vaults = BTreeSet::from([append.target().vault()]);
+        if let Some(why) = self.why_not_here(&vaults).await {
+            return Err(ProgramWriteError::Failed(format!(
+                "nobody can append this: {why}, and no other Mac is asked"
+            )));
+        }
+
+        let reason = clean_reason(Some(reason));
+        let text = prompt::append_prompt_text(append.target().reference(), reason.as_deref());
+        let appended = match self.approve_here(&text).await {
+            Ok(()) => self
+                .append_detached(append, WRITE_DEADLINE)
+                .await
+                .map_err(Miss::here),
+            Err(miss) => Err(miss),
+        };
+
+        match appended {
+            Ok(written) => Ok(ProgramWritten {
+                source: "this Mac".to_owned(),
+                written,
+            }),
+            Err(Miss::Denied(message)) => Err(ProgramWriteError::Denied(message)),
+            Err(Miss::Failed(message)) => Err(ProgramWriteError::Failed(message)),
+            Err(Miss::Unconfirmed(message)) => Err(ProgramWriteError::Unconfirmed(message)),
+        }
+    }
+
+    /// Asks the owner to approve `text` with this Mac's own Touch ID
+    async fn approve_here(&self, text: &str) -> Result<(), Miss> {
+        let Some(on_mac) = self.on_mac() else {
+            return Err(Miss::Failed("this Mac: no Touch ID".to_owned()));
+        };
+        match on_mac.mac.touch_id(text, CANCEL_TITLE).await {
+            TouchId::Approved => Ok(()),
+            TouchId::Review => Err(Miss::Denied("this Mac: not approved".to_owned())),
+            TouchId::Away => Err(Miss::Failed(
+                "this Mac: the prompt was taken down, the owner seems away".to_owned(),
+            )),
+            TouchId::Unavailable => {
+                Err(Miss::Failed("this Mac: Touch ID is unavailable".to_owned()))
+            }
+        }
     }
 }
 

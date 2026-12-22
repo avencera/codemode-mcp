@@ -37,7 +37,7 @@ use crate::{
     notify::{Notification, Priority},
     oauth::{Callback, LoginStatus, OAuthError},
     passkeys::{PasskeyError, Passkeys},
-    secrets,
+    secrets::{self, write::Append},
     upstream::UpstreamStatus,
     web,
 };
@@ -709,7 +709,24 @@ pub struct OpWriteRequest {
     pub companion: Option<String>,
 }
 
-/// Answer of `POST /admin/op/write`; names references, never values
+/// Body of `POST /admin/op/append`: text a program adds to the end of a text
+/// field in 1Password, on this Mac once the owner approves
+///
+/// A route of its own rather than a flag on [`OpWriteRequest`]: a daemon from
+/// before it would ignore the flag and replace the field
+#[derive(Serialize, Deserialize)]
+pub struct OpAppendRequest {
+    /// The `op://vault/item/[section/]field` reference
+    pub reference: String,
+    /// The text to add
+    pub text: String,
+    /// Why, shown quoted in the prompt; required
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Answer of `POST /admin/op/write` and `POST /admin/op/append`; names
+/// references, never values
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OpWriteResponse {
@@ -836,6 +853,7 @@ pub fn router(app: &App) -> Router {
         .route("/admin/op/read", post(op_read))
         .route("/admin/op/find", post(op_find))
         .route("/admin/op/write", post(op_write))
+        .route("/admin/op/append", post(op_append))
         .route("/admin/secrets/forget", post(forget_secrets))
         .route("/admin/oauth/login", post(oauth_login))
         .route("/admin/oauth/status", post(oauth_status))
@@ -1504,6 +1522,43 @@ async fn op_write(
         .secrets()
         .onepassword
         .write_for_program(&ask)
+        .await;
+
+    Json(op_write_response(answer)).into_response()
+}
+
+/// Appends text a program gives to a field, for `codemode-mcp op append`
+///
+/// Needs the owner proof as `/admin/op/write` does, and waits for the
+/// owner's Touch ID on this Mac
+async fn op_append(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    request: Result<Json<OpAppendRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(refused) = state.not_owner(&headers, "/admin/op/append") {
+        return refused;
+    }
+    let invalid = |message: String| Json(OpWriteResponse::Invalid { message }).into_response();
+    // the extractor's own message can quote part of the text
+    let Ok(Json(request)) = request else {
+        return invalid(
+            "the append request is not a JSON object of a `reference`, a `text` and a `reason`"
+                .to_owned(),
+        );
+    };
+    let append = match Append::parse(&request.reference, &request.text) {
+        Ok(append) => append,
+        Err(message) => return invalid(message),
+    };
+    let Some(reason) = request.reason.filter(|reason| !reason.trim().is_empty()) else {
+        return invalid("an append needs a reason, which the prompt shows".to_owned());
+    };
+    let answer = state
+        .gateway
+        .secrets()
+        .onepassword
+        .append_for_program(&append, &reason)
         .await;
 
     Json(op_write_response(answer)).into_response()

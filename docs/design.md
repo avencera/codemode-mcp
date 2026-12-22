@@ -384,7 +384,7 @@ credential writes it back this way
   anywhere (a key containing `passkey`, or a `type`, `category` or `purpose` of that kind) is refused, since `op
   item edit --help` (op 2.42) says a JSON template overwrites passkeys. How `op item get` shows a passkey is
   unconfirmed, so every `LOGIN` and `PASSKEY` item is refused as well, whatever its JSON shows. An item with
-  `files` or of category `DOCUMENT` is refused, since whether attachments survive a template edit is unconfirmed.
+  `files` or of category `DOCUMENT` is edited only behind two checks (`secrets/write/kept.rs`), below.
   Each field is then set in the JSON: a label matching without regard to case or an id matching exactly, in the
   named section (matched the same way) or, without one, in any section; several matches are refused. `Writes`
   refuses two references to one field name of an item whatever their sections (`Item/token` and
@@ -398,6 +398,27 @@ credential writes it back this way
   forward one line of `op`'s stderr with every value of the batch and every field value of the item (and their
   JSON-escaped forms) replaced with `[redacted]`, longest first. The item JSON is held in `Zeroizing` buffers where
   it is bytes and never logged
+- Attached files: 1Password does not document what a template edit does to them. The `op` 2.43.0 binary was read
+  (not run against an account) and copies the edited item's file fields into the result (`sof.copyFileFields`),
+  ignoring the template's `files`, so files survive and a new name for one is dropped without an error. That is not
+  trusted of other versions: while planning, the edited JSON goes to `op item edit ID --vault V --dry-run --reveal
+  --format json`, which runs the same edit up to the save, and its answer must hold every file (id, name, size,
+  section) and no other, every field (id, section, type, purpose, label, and its value unless the batch sets it),
+  every section, and the same title, category, tags, websites and favorite mark. Each field the batch adds must be
+  there too, in the section it was put in; it and a new section are found by label, since `op` may give them other
+  ids. No other field may appear with a value. Otherwise, or when the dry run fails, the batch is refused with
+  nothing written. After the edit the item is fetched again with `--cache=false` and compared the same way; a
+  difference or a failed fetch is `write_unconfirmed`, naming what was written, and the rest of the batch is not
+  written. The file bytes are not downloaded: 1Password stores them apart from the item under the file's id. A
+  target that names an attached file is refused, since as a field it would share the file's reference.
+- Appending (`op append REFERENCE`, `POST /admin/op/append`): the text on stdin goes below what a `STRING` field holds,
+  worked out from the item the edit itself fetched, then takes the path above. With attached files, the dry run and
+  the item read back must hold exactly the old text and the new. `notesPlain` is added as the built-in field
+  (`purpose` `NOTES`) when `op` shows none; any other missing field or item is refused. It has a route of its own,
+  since a daemon from before it would ignore a flag on `/admin/op/write` and replace the field. Companions are not
+  raced for the same reason, and because two Macs that both append add the text twice; a spoke is told to use the
+  hub. A field that already ends with the text is refused, which makes a retry safe unless something else was
+  appended in between; refusing text found anywhere in the field would also refuse a line meant to repeat
 - Detached: once Touch ID approves, the write runs in its own task under `WRITE_DEADLINE` (300 s), holding this
   Mac's write lock (`OnePassword::writing`) on the gateway or the prompt lock on a companion, so a lost race, a
   hangup or the request timeout cannot kill `op` mid-edit. A timeout or a lost answer after `op` had the item, and
@@ -1611,8 +1632,8 @@ calls = [{ tool = "authenticate" }, { tool = "list_environments" }]
 - Program writes: how `op item get --format json` shows a passkey was not confirmed (no item with one was read),
   so every `LOGIN` and `PASSKEY` item is refused whatever its JSON shows, and any other item is refused when its
   JSON names a `passkey` key or type. If `op` left a passkey out of the JSON of an item of another category, a
-  write to it would overwrite that passkey (restore it from the item's history). Whether
-  attached files survive a template edit was not confirmed either, so items with files are refused. Two Macs that
+  write to it would overwrite that passkey (restore it from the item's history). That `op` keeps attached files was
+  read from its binary and is checked on every edit, but not yet seen on a real item. Two Macs that
   both approve one write at the same moment can each add a field or create an item that did not exist yet
 
 ## Open questions
