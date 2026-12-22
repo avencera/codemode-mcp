@@ -86,6 +86,11 @@ impl Kept {
                 return Some(format!("the field {}", shown(&field.label)));
             }
         }
+        // an empty one is allowed, since `op` may show a built-in field, such as
+        // the notes, that it left out before
+        if let Some(added) = after.fields.iter().find(|field| !field.value.is_empty()) {
+            return Some(format!("the fields, by adding {}", shown(&added.label)));
+        }
         for section in self.wanted.sections.iter().take(self.old_sections) {
             if !take(&mut after.sections, |found| found == section) {
                 return Some(format!("the section {}", shown(&section.label)));
@@ -409,6 +414,28 @@ mod tests {
         let loose = with(none.clone(), none.clone())?;
         assert!(!missing(&loose, &loose)?);
         assert!(missing(&loose, &with(certs, none)?)?);
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_nobody_asked_for_is_named_unless_it_is_empty() -> Result<(), String> {
+        let with = |extra: Value| -> Result<Option<String>, String> {
+            let mut after = edited()?;
+            let fields = after["fields"].as_array_mut().ok_or("fields")?;
+            fields.push(extra);
+
+            Ok(kept()?.missing_from(&after))
+        };
+        let twin = json!({ "id": "t2", "label": "token", "type": "CONCEALED", "value": "old" });
+        assert_eq!(
+            with(twin)?,
+            Some("the fields, by adding \"token\"".to_owned())
+        );
+        // built in, and shown by `op` with nothing in it
+        let notes = json!({ "id": "notesPlain", "label": "notesPlain", "type": "STRING",
+                            "purpose": "NOTES" });
+        assert_eq!(with(notes)?, None);
 
         Ok(())
     }

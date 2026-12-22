@@ -406,18 +406,19 @@ credential writes it back this way
   section) and no other, every field (id, section, type, purpose, label, and its value unless the batch sets it),
   every section, and the same title, category, tags, websites and favorite mark. Each field the batch adds must be
   there too, in the section it was put in; it and a new section are found by label, since `op` may give them other
-  ids. Otherwise, or when the dry run fails, the batch is refused with nothing written. After the edit the
-  item is fetched again with `--cache=false` and compared the same way; a difference or a failed fetch is
-  `write_unconfirmed`, naming what was written, and the rest of the batch is not written. The file bytes are not
-  downloaded: 1Password stores them apart from the item under the file's id. A target that names an attached file is
-  refused, since as a field it would share the file's reference.
+  ids. No other field may appear with a value. Otherwise, or when the dry run fails, the batch is refused with
+  nothing written. After the edit the item is fetched again with `--cache=false` and compared the same way; a
+  difference or a failed fetch is `write_unconfirmed`, naming what was written, and the rest of the batch is not
+  written. The file bytes are not downloaded: 1Password stores them apart from the item under the file's id. A
+  target that names an attached file is refused, since as a field it would share the file's reference.
 - Appending (`op append REFERENCE`, `POST /admin/op/append`): the text on stdin goes below what a `STRING` field holds,
   worked out from the item the edit itself fetched, then takes the path above. With attached files, the dry run and
   the item read back must hold exactly the old text and the new. `notesPlain` is added as the built-in field
   (`purpose` `NOTES`) when `op` shows none; any other missing field or item is refused. It has a route of its own,
   since a daemon from before it would ignore a flag on `/admin/op/write` and replace the field. Companions are not
   raced for the same reason, and because two Macs that both append add the text twice; a spoke is told to use the
-  hub. A field that already ends with the text is refused, which makes a retry safe
+  hub. A field that already ends with the text is refused, which makes a retry safe unless something else was
+  appended in between; refusing text found anywhere in the field would also refuse a line meant to repeat
 - Detached: once Touch ID approves, the write runs in its own task under `WRITE_DEADLINE` (300 s), holding this
   Mac's write lock (`OnePassword::writing`) on the gateway or the prompt lock on a companion, so a lost race, a
   hangup or the request timeout cannot kill `op` mid-edit. A timeout or a lost answer after `op` had the item, and

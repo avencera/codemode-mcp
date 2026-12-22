@@ -643,7 +643,7 @@ impl OnePassword {
     ///
     /// The text goes on a line of its own below what the field holds. A field
     /// that ends with it already is refused, so trying again after an answer
-    /// was lost cannot add it twice
+    /// was lost adds it twice only when something else was added in between
     pub(crate) async fn append_detached(
         &self,
         append: &Append,

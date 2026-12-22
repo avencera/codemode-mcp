@@ -585,7 +585,8 @@ Mac or phone is asked, and on a spoke the command is refused: run it on the hub.
 What it does: the field's text is read, the new text put on a line of its own below it, and the item \
 written back. Attached files and every other field are checked as for `op write`, and Logins are refused \
 the same way. A field that already ends with the text is left alone, so an append whose answer was \
-lost can be run again without adding it twice.";
+lost can be run again without adding it twice, unless something else was added after it: check the \
+field first if it may have been.";
 
 const OP_AFTER_HELP: &str = "\
 Who approves: while the owner is at this Mac, its own Touch ID prompt names every value and the \
@@ -1013,7 +1014,8 @@ async fn op_append(config: &Config, reference: String, reason: String) -> Result
             Err(error) if may_have_reached_daemon(&error) => {
                 return Err(error.wrap_err(
                     "the daemon did not confirm the append, so the text may have been added; \
-                     check the item in 1Password, or run the same append again",
+                     check the item in 1Password, or run the same append again if nothing was \
+                     added to the field since",
                 ));
             }
             Err(error) => return Err(error),
@@ -1033,7 +1035,7 @@ async fn op_append(config: &Config, reference: String, reason: String) -> Result
         admin::OpWriteResponse::Failed { message } => bail!("not written: {message}"),
         admin::OpWriteResponse::Unconfirmed { message } => bail!(
             "the text may have been added: {message}\nCheck the item in 1Password, or run the \
-             same append again"
+             same append again if nothing was added to the field since"
         ),
     }
 }

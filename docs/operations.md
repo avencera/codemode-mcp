@@ -329,10 +329,10 @@ What a write does to each `op://vault/item/[section/]field`:
   Credential or another non-Login item.
 - An item with attached files (a Document included) keeps them: only the fields you name change. 1Password does not
   document what such an edit does to files, so `op` first works it out in a dry run, and the batch is refused when
-  the result would lose or change a file, another field, a section, the title, tags or websites, or lacks a field
-  you add. Once written, the item is read back and compared again; if something is missing, the command says so as
-  an unconfirmed write (exit 1), so check the item and its history in 1Password. Files are compared by id, name,
-  size and section, not by downloading them. This needs an `op` with `item edit --dry-run`.
+  the result would lose or change a file, another field, a section, the title, tags or websites, lacks a field you
+  add, or has one nobody asked for. Once written, the item is read back and compared again; if something is wrong,
+  the command says so as an unconfirmed write (exit 1), so check the item and its history in 1Password. Files are
+  compared by id, name, size and section, not by downloading them. This needs an `op` with `item edit --dry-run`.
 - An attached file cannot be written, replaced or renamed: a reference that names one, such as
   `op://Private/Signing Cert/cert.p12`, is refused. `op` (2.43) ignores a new name for a file, and every way it has
   to change one uploads it again under a new id. Do that in the 1Password app.
@@ -393,7 +393,8 @@ could each add the text, and a spoke refuses the command: run it on the hub.
 Everything else on the item is kept and checked as for `op write`, attached files included, and on an item with
 attached files the old text of the field is checked to be there too. Logins and Passkey items are refused the same
 way. A field that already ends with the text is left alone and the command says so, so an append whose answer was
-lost can be run again.
+lost can be run again. If something else may have been added since, check the field first: the text no longer ends
+it, so it would be added a second time.
 
 ### Let agents write env files
 
